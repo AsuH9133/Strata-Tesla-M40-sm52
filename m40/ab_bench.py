@@ -1,4 +1,13 @@
-"""A/B benchmark for the local sm_52 build.
+"""A/B benchmark for a local sm_52 build.
+
+Every path is discovered from where this file sits, with an environment override for the odd layout:
+
+  STRATA_HOME      the folder holding the data folder, the build folders and the generated *.local.json
+                   (default: the repository's parent, which is how the published scripts are laid out)
+  STRATA_TERMINAL  the terminal folder (default: <repo>/terminal, or <repo>/src/terminal on older checkouts)
+  STRATA_PROFILE   the profile the server is started with (default: <STRATA_HOME>/run-qwen4-q4ks.local.json)
+  PY               the Python that has the terminal's dependencies (default: this interpreter)
+  AB_MODEL         the model name the request must carry (default: qwen4)
 
 Usage:
   python ab_bench.py single baseline
@@ -18,15 +27,28 @@ from pathlib import Path
 import psutil
 import requests
 
-ROOT = r"D:\VibeCoding\Strata-Tesla-M40-sm52"
-UP = os.path.join(ROOT, "upstream-v0.2.29")
-TERMINAL = os.path.join(UP, "src", "terminal")
-PY = os.path.join(ROOT, "Strata-Tesla-M40-sm52-main", ".venv", "Scripts", "python.exe")
-PROFILE = os.path.join(UP, "run-q2_0-v029.json")
-LOG = os.path.join(UP, "serve-ab.log")
-RESULTS = os.path.join(UP, "ab-results.jsonl")
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+ROOT = Path(os.environ.get("STRATA_HOME") or REPO.parent)
+
+
+def _terminal() -> Path:
+    named = os.environ.get("STRATA_TERMINAL")
+    if named:
+        return Path(named)
+    for candidate in (REPO / "terminal", REPO / "src" / "terminal"):
+        if (candidate / "strata.py").is_file():
+            return candidate
+    return REPO / "terminal"
+
+
+TERMINAL = _terminal()
+PY = os.environ.get("PY") or sys.executable
+PROFILE = os.environ.get("STRATA_PROFILE") or str(ROOT / "run-qwen4-q4ks.local.json")
+LOG = str(ROOT / "ab-serve.log")
+RESULTS = str(ROOT / "ab-results.jsonl")
 URL = "http://127.0.0.1:8080/v1/chat/completions"
-MODEL = "qwen3.8-flash-next-q2_0"
+MODEL = os.environ.get("AB_MODEL", "qwen4")
 
 SHORT = "用一句话说明你是谁。"
 MEDIUM = (

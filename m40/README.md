@@ -15,37 +15,64 @@ The exact diff is in `m40-sm52-v029.patch` (apply from the repository root with
 
 ## Build
 
-Requires CUDA 12.x and MSVC 2022 Build Tools. The scripts use Ninja with a manually
-set MSVC/SDK environment (`vcvars64.bat` calls `reg.exe`, which some security
-policies block).
+Requires CUDA 12.x and MSVC 2022 Build Tools; CMake and Ninja (a `cmake` and a `ninja`
+on `PATH`, or the ones of `terminal/.venv` — `pip install cmake ninja`). The scripts use
+Ninja with a manually set MSVC/SDK environment (`vcvars64.bat` calls `reg.exe`, which
+some security policies block).
 
-- `build-m40-ninja.bat` — Qwen3.8-Flash-Next engine (default geometry).
+**No script names a drive, a Visual Studio version, a Windows SDK version or a CUDA
+version.** `_toolchain.bat` finds them on the machine that runs it: `vswhere` for the
+C++ tools, the newest folder under `Windows Kits\10`, the newest `CUDA\v*`, `cmake` and
+`ninja` beside it or on `PATH`. Each value can be overridden from the environment
+(`STRATA_ROOT`, `STRATA_HOME`, `STRATA_VC_DIR`, `STRATA_SDK_DIR`, `CUDA_HOME`,
+`STRATA_CMAKE`, `PY`).
+
+- `build-m40-ninja.bat` / `build-m40.bat` — Qwen3.8-Flash-Next engine (default geometry).
+- `build-m40-vs.bat` — the same with the Visual Studio generator (A/B).
 - `build-q4lite-ninja.bat` — Qwen4-35B-A3B engine (`-DSTRATA_GEOMETRY=q4_lite`,
   `-DSTRATA_NATIVE_EXPERTS=ON`).
 
-Both pass `-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52`. Copy
-`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`, `nvblas64_12.dll` next to
-`strata.exe`.
+All pass `-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52` and write to
+`%STRATA_HOME%\build-<name>` (the folder that holds `Strata-data`, or the repository
+itself when the data folder is not beside it).
 
 ## Run
 
-The `run-*.json` profiles contain absolute Windows paths from the machine this was
-developed on (`D:\VibeCoding\...`). Adjust the paths (exe, pack, model, log) to your
-own layout, then:
+Profiles are **generated**, not written with absolute paths. `run-*.template.json` holds
+`${ROOT}` / `${BUILD}` / `${DATA}` / `${CUDA_BIN}` / `${PLE_GGUF}` placeholders;
+`make_profile.py` fills them from this computer and writes `*.local.json`, which is what
+the server reads:
 
 ```bat
-python strata.py serve --profile <json> --port 8080
+run-q4-q4ks.bat                 :: profile + server on port 8080
+run-q4-q4ks.bat 8090            :: another port
 ```
 
-| Profile | Model | Quant | Context |
+Anything that is *this machine's own* (the PLE GGUF of a Hugging Face cache, a different
+context, a different port) goes into a `*.env.bat` beside the script — the one place a
+path of this computer is written down:
+
+```bat
+rem run-qwen4-q4ks.env.bat
+set "STRATA_PLE_GGUF=D:\path\to\Qwen4-35B-A3B.Q4_K_S.gguf"
+set "CONTEXT=262144"
+```
+
+| Script | Model | Quant | Context |
 | --- | --- | --- | --- |
-| `run-q2_0-v029.json` | Qwen3.8-Flash-Next | Q2_0 | 32k |
-| `run-q4-iq3xxs.json` | Qwen4-35B-A3B | IQ3_XXS | 32k |
-| `run-q4-q4ks.json` | Qwen4-35B-A3B | Q4_K_S | 256k |
+| `run-q2_0-v029.bat` | Qwen3.8-Flash-Next | Q2_0 | 32k |
+| `run-q4-iq3xxs.bat` | Qwen4-35B-A3B | IQ3_XXS | 32k |
+| `run-q4-q4ks.bat` | Qwen4-35B-A3B | Q4_K_S | 128k (256k with `CONTEXT`) |
 
 The Qwen4 profiles need a q4_lite engine plus a converted model pack
 (`tools/qwen4_split_gguf.py` → `tools/iq_pack.py --compat-bf16` →
 `tools/make_profile.py` → `tools/qwen4_mtp_rt.py`).
+
+One property the launcher and the engine must agree on: a Tesla M40 is compute
+capability 5.2, so `terminal/` admits Maxwell cards (`setup.old_gpu_runnable`,
+`Catalog._admit_old_nvidia`, `settings.old_nvidia_cards`) and still refuses to *install*
+a ready-made engine for one — none holds sm_52 code, and the source build here is the
+engine that does.
 
 ## Notes
 

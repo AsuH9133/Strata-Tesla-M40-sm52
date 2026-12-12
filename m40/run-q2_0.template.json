@@ -1,0 +1,42 @@
+{
+ "_comment": "Template for run-q2_0.local.json: Qwen3.8-Flash-Next at Q2_0 on the default-geometry engine. Paths are filled by make_profile.py; run-q2_0-v029.bat does the work.",
+ "exe": "${BUILD}/strata.exe",
+ "args": [
+  "--pack",
+  "${DATA}/packs/q2_0",
+  "--native",
+  "${DATA}/models/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
+  "--ple-gguf",
+  "${DATA}/models/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf",
+  "--expert-profile",
+  "${DATA}/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "auto",
+  "--spec",
+  "4",
+  "--spec-min-p",
+  "0.5",
+  "--mtp",
+  "${DATA}/mtp/rt",
+  "--max-context",
+  "${CONTEXT:-32768}",
+  "--kv",
+  "int8",
+  "--mmap-experts",
+  "--pool-workers",
+  "9"
+ ],
+ "cwd": "${ROOT}",
+ "tokenizer": "${DATA}/packs/q2_0/tokenizer",
+ "model_name": "qwen3.8-flash-next-q2_0",
+ "log": "${ROOT}/strata-q2_0.log",
+ "lib_dirs": [
+  "${CUDA_BIN}"
+ ],
+ "port": 8080,
+ "cuda": 12,
+ "gpu": 0,
+ "gpus_asked": true
+}
