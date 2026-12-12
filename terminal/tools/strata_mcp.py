@@ -1700,11 +1700,16 @@ class Strata:
             amd = kfd_gpus()
         # A PC whose only NVIDIA cards are Pascal / Volta (two GTX 1080s) and that has no AMD card Strata can use: setup runs them with the
         # CUDA 12 engine (old_gpus_opt_in), so the app must not call it "no supported graphics card" and start both cards Off (#3655).
-        # A PC with a newer card keeps recommending that one; naming an old card is still the opt-in.
+        # A PC with a newer card keeps recommending that one; naming an old card is still the opt-in.  This fork admits Maxwell (5.x, the
+        # Tesla M40) the same way: old_gpu_runnable covers 5.0 to 7.0 and the engine is the sm_52 source build (m40/README.md).
         try:
-            if S and nv and S.old_gpus_opt_in(nv, (), None, any(g.get("usable") for g in amd)):
+            runnable = getattr(S, "old_gpu_runnable", None)
+            admits = getattr(S, "old_cuda12_card", None) or S.sm60_card
+            ok = bool(runnable(nv, (), any(g.get("usable") for g in amd))) if runnable else \
+                bool(S.old_gpus_opt_in(nv, (), None, any(g.get("usable") for g in amd)))
+            if S and nv and ok:
                 for g in nv:
-                    if S.sm60_card(g["arch"]) and g.get("problem") and "older than the RTX 20" in str(g["problem"]):
+                    if admits(g["arch"]) and g.get("problem") and "older than the RTX 20" in str(g["problem"]):
                         g["problem"], g["usable"], g["engine_variant"] = None, True, "cuda12"
         except Exception:                               # noqa: BLE001 - the hardware page never breaks over this
             pass
