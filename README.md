@@ -224,7 +224,7 @@ Build and run notes, the A/B switch benchmarks and the detailed write-up are in 
 
 ## Acknowledgments
 
-This fork is based on **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and its contributors (MIT).
+This fork is based on **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and its contributors (MIT), and builds on the M40 / sm_52 compatibility patch from **[Procyan/Strata-Tesla-M40-sm52](https://github.com/Procyan/Strata-Tesla-M40-sm52)**.
 
 <a id="using-it"></a>
 

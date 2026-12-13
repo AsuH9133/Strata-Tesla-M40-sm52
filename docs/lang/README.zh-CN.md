@@ -223,7 +223,7 @@ strata launch
 
 ## 致谢
 
-本分支基于 Niko1221 及其贡献者的 [Strata](https://github.com/Niko1221/Strata)（MIT）。
+本分支基于 Niko1221 及其贡献者的 [Strata](https://github.com/Niko1221/Strata)（MIT），并沿用了 [Procyan/Strata-Tesla-M40-sm52](https://github.com/Procyan/Strata-Tesla-M40-sm52) 的 M40 / sm_52 兼容性补丁。
 
 <a id="using-it"></a>
 
