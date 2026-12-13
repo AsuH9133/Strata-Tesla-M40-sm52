@@ -62,7 +62,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI2QjA5OTk5MDU1MjFGNUUKUldSZUgxSUZtWm13dHNGRU40N2xOUjdZZGpvcGl0NTB2WGxnS3VTc2RlakpSbnBxUkxndHNFY0oK",
       "endpoints": [
-        "http://127.0.0.1:9/strata-m40-no-update.json"
+        "https://github.com/Niko1221/Strata/releases/latest/download/strata-m40-no-update.json"
       ],
       "windows": {
         "installMode": "passive"
