@@ -32,4 +32,19 @@ try {
 if (!pkg) fail('no sm_52 engine component in resources/engine-bundle (run package_engine.py --arch sm_52)');
 if (!existsSync(join(eb, pkg.name, pkg.m.entrypoint || 'strata.exe'))) fail(`engine entrypoint missing in ${pkg.name}`);
 
-console.log(`prepare-m40: OK — node, control, and sm_52 engine ${pkg.name} staged`);
+// Qwen4-35B-A3B runs on the q4_lite shape engine; Swift / Flash-Next models run on the main one. Both must ship.
+const shapeDir = join(eb, 'shapes', 'q4_lite');
+let shapePkg = null;
+try {
+  for (const name of readdirSync(shapeDir, { withFileTypes: true })) {
+    if (!name.isDirectory() || name.name.startsWith('.')) continue;
+    const mf = join(shapeDir, name.name, 'engine-component.json');
+    if (!existsSync(mf)) continue;
+    const m = JSON.parse(readFileSync(mf, 'utf8'));
+    if (m.id === 'strata-q4-lite' && m.shape === 'q4_lite' && (m.archs || []).includes('sm_52')) { shapePkg = { name: name.name, m }; break; }
+  }
+} catch { /* handled below */ }
+if (!shapePkg) fail('no q4_lite shape engine in resources/engine-bundle/shapes/q4_lite (Qwen4 needs it)');
+if (!existsSync(join(shapeDir, shapePkg.name, shapePkg.m.entrypoint || 'strata.exe'))) fail(`q4_lite engine entrypoint missing in ${shapePkg.name}`);
+
+console.log(`prepare-m40: OK — node, control, sm_52 engine ${pkg.name}, q4_lite shape engine ${shapePkg.name} staged`);

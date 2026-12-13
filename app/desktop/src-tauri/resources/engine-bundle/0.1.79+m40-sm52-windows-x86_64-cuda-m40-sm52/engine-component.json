@@ -14,8 +14,8 @@
  "files": [
   {
    "path": "strata.exe",
-   "sha256": "c0f407b869ab55b651d0420b218b1f6e9b52ac032cf34ed728a8f3300178fc1c",
-   "bytes": 119474176
+   "sha256": "986c3a60b3106195308e911df84bf6f5464d6121d84dfb0065046fd469060248",
+   "bytes": 118567936
   },
   {
    "path": "strata-vision.exe",
@@ -76,5 +76,5 @@
  "signature": null,
  "variant": "m40-sm52",
  "min_runtime": "0.1.46",
- "notes": "Tesla M40 (Maxwell sm_52) source build from the v0.2.30 sm52 fork; CUDA 12.9, q4_lite geometry, native experts. Includes the CPU picture reader (strata-vision.exe, official 0.1.73 CUDA12 build)."
+ "notes": "Tesla M40 (Maxwell sm_52) Flash-Next geometry Strata engine; serves Swift / Qwen3.8-Flash-Next models. CUDA 12.9. Qwen4-35B-A3B runs on the separate strata-q4-lite shape engine."
 }

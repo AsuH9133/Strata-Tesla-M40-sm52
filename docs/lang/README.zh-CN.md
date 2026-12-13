@@ -209,7 +209,7 @@ strata launch
 ### 四、图片识别
 
 - 内置的 CPU 图片读取器启用 Qwen4 图片输入（mmproj + `strata-vision.exe`），已端到端验证：给定图片时视觉路径返回 `SVE1` token。
-- 另外编译并验证了 sm_52 的 Flash-Next 引擎，可加载 q4_lite 引擎无法读取的 Swift IQ2_XS 模型包。这是可选构建路径（`m40/build-flashnext-ninja.bat`），未包含在交付安装包中。
+- 交付安装包内置**两套** sm_52 引擎：主引擎采用 Flash-Next 几何，负责 Swift / Qwen3.8-Flash-Next 模型包（q4_lite 引擎读不了它们的几何）；另有一套独立的 `strata-q4-lite` 形状引擎负责 Qwen4-35B-A3B。两者均已端到端验证可启动各自模型；Flash-Next 的构建脚本见 [`m40/build-flashnext-ninja.bat`](../../m40/build-flashnext-ninja.bat)。
 
 ### 五、实测与硬件边界
 
