@@ -71,11 +71,29 @@ class OptIn(unittest.TestCase):
     """Pascal / Volta cards are used only when chosen; a PC with a newer card keeps recommending the newer one."""
 
     def setUp(self):
-        self.env = mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": ""})
+        self.env = mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": "", "STRATA_EXPERIMENTAL_SM52": ""})
         self.env.start()
 
     def tearDown(self):
         self.env.stop()
+
+    def test_a_m40_is_a_card_the_screens_may_use_but_setup_installs_no_package(self):
+        """This fork (m40/README.md): the Tesla M40 (5.2) runs an engine built from source, so the hardware page and
+        `strata launch` must not call it "no supported graphics card" (old_gpu_runnable).  setup's own decision stays
+        no: the only ready-made package is the sm_60 / sm_70 one, and installing it would fail at run time instead of
+        saying why now."""
+        m40 = card(0, "Tesla M40 12GB", 12.0, "52")
+        rtx = card(1, "NVIDIA GeForce RTX 3090", 24.0, "86")
+        self.assertIn("only kind", setup.old_gpu_runnable([m40]))
+        self.assertIn("you chose GPU 0", setup.old_gpu_runnable([{**m40}, rtx], [0]))
+        self.assertIsNone(setup.old_gpu_runnable([{**m40}, rtx]))              # a newer card beside it: not named, not admitted
+        self.assertIsNone(setup.old_gpu_runnable([card(0, "Tesla K80", 12.0, "37")]))
+        self.assertIsNone(setup.old_gpu_runnable([]))
+        with mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM52": "1"}):
+            self.assertEqual(setup.old_gpu_runnable([{**m40}, rtx]), "STRATA_EXPERIMENTAL_SM52=1")
+        self.assertIsNone(setup.old_gpus_opt_in([m40]))                        # setup: still no package for 5.x
+        self.assertIn("not supported", setup.gpu_problem(m40))
+        self.assertIn("m40/README.md", setup.gpu_problem(m40))                 # the way forward is the source build
 
     def test_reasons(self):
         rtx = card(0, "RTX 3090", 24.0, "86")

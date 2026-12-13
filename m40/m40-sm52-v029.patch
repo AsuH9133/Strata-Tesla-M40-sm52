@@ -1,0 +1,52 @@
+diff --git a/engine/src/core/device.cu b/engine/src/core/device.cu
+index 5c59554..e90a4fa 100644
+--- a/engine/src/core/device.cu
++++ b/engine/src/core/device.cu
+@@ -309,8 +309,8 @@ DeviceInfo device_info(int ordinal) {
+     // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
+     // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
+ #if defined(STRATA_EXPERIMENTAL_SM60)
+-    constexpr int kMinCc = 60;
+-    const char* const kNeed = "6.0 or newer (this is the experimental Pascal / Volta build)";
++    constexpr int kMinCc = 52;
++    const char* const kNeed = "5.2 or newer (this is the experimental Maxwell / Pascal / Volta build)";
+ #else
+     constexpr int kMinCc = 75;
+     const char* const kNeed = "7.5 or newer (RTX 20 / 30 / 40 / 50 series)";
+diff --git a/engine/src/kernels/cuda/vhead_bitplane.cu b/engine/src/kernels/cuda/vhead_bitplane.cu
+index d77b03e..5522db9 100644
+--- a/engine/src/kernels/cuda/vhead_bitplane.cu
++++ b/engine/src/kernels/cuda/vhead_bitplane.cu
+@@ -33,6 +33,20 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
++
++// sm_52 (Maxwell) has no native atomicAdd(double*, double). Emulate it with a 64-bit CAS loop on the shared-memory slot.
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
++__device__ __forceinline__ double strata_atomic_add_double_sm52(double* address, double val) {
++    unsigned long long int* a = reinterpret_cast<unsigned long long int*>(address);
++    unsigned long long int old = *a, assumed;
++    do {
++        assumed = old;
++        const double next = __longlong_as_double(assumed) + val;
++        old = atomicCAS(a, assumed, __double_as_longlong(next));
++    } while (assumed != old);
++    return __longlong_as_double(old);
++}
++#endif
+ #include <cstdlib>
+ #include <cstring>
+ 
+@@ -477,7 +491,11 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
+         }
+         x_sum[(size_t) t * nb32 + b] = (float) s * dx;
+         const int grp = b / bpg;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
++        strata_atomic_add_double_sm52(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
++#else
+         atomicAdd(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
++#endif
+     }
+     __syncthreads();
+     if (tid == 0) {

@@ -1172,6 +1172,42 @@ class MixedGraphics(unittest.TestCase):
         self.assertFalse(by["NVIDIA GeForce GTX 1080"]["usable"])
         self.assertTrue(by["NVIDIA GeForce RTX 3060"]["usable"])
 
+    def test_a_lone_m40_is_a_working_pc_on_the_sm_52_build(self):
+        """This fork (m40/README.md): a Tesla M40 (5.2) runs the engine built from source for sm_52, so the hardware report must not flag it
+        'not supported' when it is all the PC has - the app then said "no supported graphics card" and started the card Off.  A newer card
+        beside it keeps the old behaviour (5.x is then an opt-in, `--gpu 0` or STRATA_EXPERIMENTAL_SM52=1)."""
+        s = M.Strata(HERE.parent)
+        S = s.setup_module()
+        m40 = [{"index": 0, "name": "Tesla M40 12GB", "vram_gb": 12.0, "arch": "52", "driver": "581.15"}]
+        patches = (mock.patch.object(M.sys, "platform", "linux"), mock.patch.object(M, "WIN", False),
+                   mock.patch.object(S, "amd_gpus", lambda: []),
+                   mock.patch.dict(M.os.environ, {"STRATA_EXPERIMENTAL_SM60": "", "STRATA_EXPERIMENTAL_SM52": ""}),
+                   mock.patch.object(S, "OLD_GPUS", None))
+        with mock.patch.object(S, "gpus", lambda: [dict(g) for g in m40]):
+            for p in patches:
+                p.start()
+            try:
+                hw = s._hardware()
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        nv = [g for g in hw["gpus"] if g["vendor"] == "nvidia"]
+        self.assertEqual([(g["usable"], g["problem"], g.get("engine_variant")) for g in nv], [(True, None, "cuda12")])
+        # a newer card in the PC: the M40 stays an opt-in, the ready-made engine is recommended
+        mixed = [{**m40[0], "index": 0}, {"index": 1, "name": "NVIDIA GeForce RTX 3060", "vram_gb": 12.0, "arch": "86", "driver": "581.15"}]
+        with mock.patch.object(S, "gpus", lambda: [dict(g) for g in mixed]):
+            for p in patches:
+                p.start()
+            try:
+                hw = s._hardware()
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        by = {g["name"]: g for g in hw["gpus"] if g["vendor"] == "nvidia"}
+        self.assertFalse(by["Tesla M40 12GB"]["usable"])
+        self.assertIn("m40/README.md", by["Tesla M40 12GB"]["problem"])          # the way forward, not a dead end
+        self.assertTrue(by["NVIDIA GeForce RTX 3060"]["usable"])
+
     def test_an_amd_card_the_installed_engine_has_no_code_for_is_not_usable(self):
         """#3203: the engine package lists its GPU code; a card outside it is flagged unusable with the plain reason, so no list offers it."""
         status = {"usable": True, "engine": {"backend": "hip", "archs": ["gfx1200", "gfx1201"]}}

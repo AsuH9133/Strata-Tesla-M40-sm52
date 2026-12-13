@@ -2140,7 +2140,7 @@ def cc(g) -> str:
     return f"{g['arch'][:-1]}.{g['arch'][-1]}"
 
 
-OLD_GPUS = None       # why Pascal / Volta cards are admitted in this run (old_gpus_opt_in), None: they are not
+OLD_GPUS = None       # why older-than-RTX-20 cards are admitted in this run (old_gpus_opt_in), None: they are not
 
 
 def experimental_sm60() -> bool:
@@ -2150,13 +2150,71 @@ def experimental_sm60() -> bool:
     return os.environ.get("STRATA_EXPERIMENTAL_SM60", "").strip() == "1" or OLD_GPUS is not None
 
 
+def experimental_sm52() -> bool:
+    """This fork: STRATA_EXPERIMENTAL_SM52=1 admits Maxwell (5.x: Tesla M40, GTX 9xx, Quadro M) beside a newer card.
+    A Maxwell card in a PC that has no newer one is admitted anyway (old_gpus_opt_in, "only kind of NVIDIA GPU"); the
+    switch is for the second card of a mixed computer.  The engine is the sm_52 source build (m40/README.md), never a
+    ready-made package: none holds sm_52 code."""
+    return os.environ.get("STRATA_EXPERIMENTAL_SM52", "").strip() == "1"
+
+
 def sm60_card(arch) -> bool:
-    return 60 <= int(arch) <= 70
+    """Pascal (6.x) and Volta (7.0): the two generations the upstream CUDA 12 engine packages hold code for."""
+    try:
+        return 60 <= int(arch) <= 70
+    except (TypeError, ValueError):
+        return False
 
 
 def maxwell_card(arch) -> bool:
     """#3218: Maxwell (5.x).  No ready-made engine holds code for it; it is a source build (docs/OLDER_GPUS.md)."""
-    return 50 <= int(arch) < 60
+    try:
+        return 50 <= int(arch) < 60
+    except (TypeError, ValueError):
+        return False
+
+
+def old_cuda12_card(arch) -> bool:
+    """Maxwell (5.x), Pascal (6.x) and Volta (7.0): every generation the sm_52-and-up CUDA 12 engine can carry code
+    for.  One predicate for admission (old_gpus_opt_in, gpu_problem) so a card admitted on one screen is not refused
+    on the next; sm60_card keeps its narrower meaning (the shipped Pascal / Volta packages) everywhere else."""
+    try:
+        return 50 <= int(arch) <= 70
+    except (TypeError, ValueError):
+        return False
+
+
+def old_gpu_admitted(arch) -> bool:
+    """Is setup's install decision for this card a yes?  Pascal / Volta through the upstream opt-in; Maxwell never, because
+    no ready-made package holds sm_52 code and installing the sm_60 / sm_70 one would only fail at run time.  The screens and
+    `strata launch` ask the wider question through old_gpu_runnable: a M40 is a card this fork can drive, only not from a
+    package (m40/README.md builds it)."""
+    return sm60_card(arch) and experimental_sm60()
+
+
+def old_gpu_runnable(found, named=(), other=False):
+    """The screens' question (not setup's): may this PC run its older-than-RTX-20 cards at all?  Pascal / Volta follow
+    `old_gpus_opt_in` exactly.  Maxwell (5.x, the Tesla M40) is this fork's own case: it is admitted when it is the only
+    NVIDIA card in the PC, when the person names it (--gpu / --gpus), or with STRATA_EXPERIMENTAL_SM52=1.  setup.py
+    keeps refusing to install a ready-made engine for 5.x, because none of them holds sm_52 code and a wrong package is
+    worse than a clear refusal: the engine is the source build in m40/README.md."""
+    old = [g for g in found if old_cuda12_card(g["arch"])]
+    if not old:
+        return None
+    why = old_gpus_opt_in(found, named, None, other)
+    if why:
+        return why
+    maxwell = [g for g in old if maxwell_card(g["arch"])]
+    if not maxwell:
+        return None
+    if experimental_sm52():
+        return "STRATA_EXPERIMENTAL_SM52=1"
+    picked = [g for g in maxwell if g["index"] in set(named)]
+    if picked:
+        return "you chose " + ", ".join(f"GPU {g['index']} ({g['name']})" for g in picked)
+    if not other and not any(int(g["arch"]) >= CUDA13_MIN_ARCH for g in found):
+        return "it is the only kind of NVIDIA GPU in this PC"
+    return None
 
 
 def maxwell_note(found) -> str:
@@ -2170,8 +2228,9 @@ def maxwell_note(found) -> str:
     return (f"{names}: Maxwell (compute capability {cc(cards[0])}). No ready-made Strata engine holds code for it, so "
             "setup cannot install one. One reporter built the engine from source for two Quadro M6000 with a CUDA 12.x "
             "toolkit (cmake -B build -G Ninja -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52) and saw about "
-            "22 tokens a second with a 1-bit Qwen3.8-Flash-Next; nobody has checked the answer text yet. Steps and "
-            "caveats: docs/OLDER_GPUS.md. A card of the RTX 20 series or newer runs the ready-made engine")
+            "22 tokens a second with a 1-bit Qwen3.8-Flash-Next. A Tesla M40 with the same kind of build answered "
+            "correctly at 40 to 46 tokens a second on Qwen4-35B-A3B, checked to 39K tokens of context (m40/README.md). "
+            "Steps and caveats: docs/OLDER_GPUS.md. A card of the RTX 20 series or newer runs the ready-made engine")
 
 
 LING_OLD_GPUS = "Ling-3.2-Air runs on them through its CUDA 12 package"
@@ -2179,10 +2238,11 @@ QWEN4_OLD_GPUS = "Qwen4-35B-A3B runs on them through its CUDA 12 engine"
 
 
 def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False, qwen4=False):
-    """Why this run may use Pascal / Volta cards (the experimental CUDA 12 engine), or None.  The cards are an opt-in:
-    the user named one (`named`: --gpu / --gpus), asked for --cuda 12, set STRATA_EXPERIMENTAL_SM60=1, or the PC has
-    no card the ready-made engine runs on and no supported AMD card (`other`; it used to stop there).  A PC with a
-    newer card keeps recommending it.  `ling`: the run is Ling-3.2-Air, whose CUDA 12 package holds code for sm_61 and sm_70 (real runs on a GTX 1070 Ti and a V100):
+    """Why this run may use older-than-RTX-20 cards (the CUDA 12 engine), or None.  The cards are an opt-in:
+    the user named one (`named`: --gpu / --gpus), asked for --cuda 12, set STRATA_EXPERIMENTAL_SM60=1 (Maxwell:
+    STRATA_EXPERIMENTAL_SM52=1), or the PC has no card the ready-made engine runs on and no supported AMD card
+    (`other`; it used to stop there).  A PC with a newer card keeps recommending it.  `ling`: the run is
+    Ling-3.2-Air, whose CUDA 12 package holds code for sm_61 and sm_70 (real runs on a GTX 1070 Ti and a V100):
     there is no opt-in for it (the owner, 2026-12-02: V100 and RTX 10 / 20 support); the other families keep the rule above."""
     old = [g for g in found if sm60_card(g["arch"])]
     if not old:
@@ -2297,11 +2357,14 @@ def config_toolkit(cfg: dict) -> int:
 
 def gpu_problem(g, together=False):
     """Why Strata cannot use this card, in plain words (None: it can)."""
-    if int(g["arch"]) < 75 and not (sm60_card(g["arch"]) and experimental_sm60()):
+    arch = int(g["arch"])
+    if arch < 75 and not old_gpu_admitted(arch):
+        hint = ("; experimental: choose it with --gpu " + str(g["index"]) + " (the CUDA 12 engine, "
+                "docs/OLDER_GPUS.md)" if sm60_card(arch) else
+                "; Maxwell only runs from a source build, docs/OLDER_GPUS.md (the sm_52 engine, "
+                "m40/README.md)" if maxwell_card(arch) else "")
         return (f"not supported - older than the RTX 20 series (compute capability {cc(g)}; Strata needs 7.5 or "
-                "newer" + ("; experimental: choose it with --gpu " + str(g["index"]) + " (the CUDA 12 engine, "
-                          "docs/OLDER_GPUS.md)" if sm60_card(g["arch"]) else
-                          "; Maxwell only runs from a source build, docs/OLDER_GPUS.md" if maxwell_card(g["arch"]) else "") + ")")
+                "newer" + hint + ")")
     if together and g["vram_gb"] < SPLIT_MIN_VRAM_GB - 0.5:
         return (f"not supported together with other GPUs - {g['vram_gb']:.0f} GB of VRAM (a card sharing the model "
                 f"needs {SPLIT_MIN_VRAM_GB} GB or more)")
