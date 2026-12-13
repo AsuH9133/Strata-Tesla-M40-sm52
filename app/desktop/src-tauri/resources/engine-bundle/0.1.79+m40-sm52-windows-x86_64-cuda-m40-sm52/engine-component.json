@@ -1,0 +1,75 @@
+{
+ "schema_version": 2,
+ "id": "strata-engine",
+ "name": "strata-engine",
+ "version": "0.1.79+m40-sm52",
+ "platform": "windows-x86_64",
+ "backend": "cuda",
+ "archs": [
+  "sm_52"
+ ],
+ "min_driver": {},
+ "build_id": "v0.2.30-sm52-local",
+ "entrypoint": "strata.exe",
+ "files": [
+  {
+   "path": "strata.exe",
+   "sha256": "c0f407b869ab55b651d0420b218b1f6e9b52ac032cf34ed728a8f3300178fc1c",
+   "bytes": 119474176
+  },
+  {
+   "path": "cublas64_12.dll",
+   "sha256": "52ce5ba0ec5327d39be6021f0f9362d2ed4d64d7206f9b5afc06398d827b8e82",
+   "bytes": 102518272
+  },
+  {
+   "path": "cublasLt64_12.dll",
+   "sha256": "71705a7cf0923f4ab034d0d2620bbfc989ff669ac3d79f868b7a7c597ca559c5",
+   "bytes": 668673536
+  },
+  {
+   "path": "cudart64_12.dll",
+   "sha256": "760c38928bbe5759f7b31ed6692599eb7ec83cedd5702e84c2b72028a89837e1",
+   "bytes": 583680
+  },
+  {
+   "path": "MSVCP140.dll",
+   "sha256": "7c26614e1d733892c2deac7e245ce115504b1d80592dd0a01b08e3e5a55f89ca",
+   "bytes": 643512
+  },
+  {
+   "path": "MSVCP140_ATOMIC_WAIT.dll",
+   "sha256": "3d0cbfaa1bf3eecf5a3f4491d2960ee803cb994f30292c6adc4a07c498f60e2b",
+   "bytes": 57792
+  },
+  {
+   "path": "VCRUNTIME140.dll",
+   "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+   "bytes": 124544
+  },
+  {
+   "path": "VCRUNTIME140_1.dll",
+   "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+   "bytes": 49792
+  },
+  {
+   "path": "licenses/microsoft-vc-runtime.txt",
+   "sha256": "9dab7b9d53b93f073dfab997cb8eddd05efb4f7d9db700fbb1f7a2cdf68ce377",
+   "bytes": 1298
+  },
+  {
+   "path": "licenses/nvidia-cuda-runtime.txt",
+   "sha256": "e21702ac031f20740f9f45fdbfab6b7313aeef5dcec2ac7afb9b36eead86fbd9",
+   "bytes": 140682
+  },
+  {
+   "path": "licenses/strata-static-components.txt",
+   "sha256": "c6058221d29c0ff79233313ed7a04f2671eed655d0415a9ab2c0e6eb80190363",
+   "bytes": 4946
+  }
+ ],
+ "signature": null,
+ "variant": "m40-sm52",
+ "min_runtime": "0.1.46",
+ "notes": "Tesla M40 (Maxwell sm_52) source build from the v0.2.30 sm52 fork; CUDA 12.9, q4_lite geometry, native experts."
+}
