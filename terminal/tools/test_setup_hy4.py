@@ -124,11 +124,11 @@ class Offered(unittest.TestCase):
                     with mock.patch.object(hy4_family, "FILES", table):
                         self.assertTrue(setup.hy4_offered(ns))
 
-    def test_the_shipped_sources_file_names_the_hf_repo_and_parts(self):
+    def test_the_shipped_sources_file_names_the_modelscope_mirror_and_parts(self):
         srcs = hy4_family.sources(env={}, shipped=hy4_family.SOURCES_FILE)
         self.assertEqual(len(srcs), 1)
         src = srcs[0]
-        base = "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
+        base = "https://www.modelscope.cn/models/strata-engine/Hy4-Flash-Strata/resolve/master"
         self.assertEqual(src["kind"], "http")
         self.assertEqual(src["base"], base)
         self.assertEqual(hy4_family.urls_for("Hy4-Flash-SQ-64.strata", src), [f"{base}/Hy4-Flash-SQ-64.strata"])

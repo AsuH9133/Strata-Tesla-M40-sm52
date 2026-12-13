@@ -1,9 +1,9 @@
 {
- "note": "Hugging Face repository for Tencent Hy4-Flash (.strata v1.0). Overridden by STRATA_HY4_SOURCE or config key hy4_source.",
+ "note": "ModelScope mirror of the Hugging Face repository strata-engine/Hy4-Flash-Strata (.strata v1.0): byte-identical files (the same pinned SHA-256), reachable in mainland China without a proxy. The Hugging Face repo is public too and can be named by hand. Overridden by STRATA_HY4_SOURCE or config key hy4_source.",
  "sources": [
   {
    "kind": "http",
-   "base": "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
+   "base": "https://www.modelscope.cn/models/strata-engine/Hy4-Flash-Strata/resolve/master"
   }
  ]
 }
