@@ -36,6 +36,20 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+
+// sm_52 (Maxwell) has no native atomicAdd(double*, double). Emulate it with a 64-bit CAS loop on the shared-memory slot.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+__device__ __forceinline__ double strata_atomic_add_double_sm52(double* address, double val) {
+    unsigned long long int* a = reinterpret_cast<unsigned long long int*>(address);
+    unsigned long long int old = *a, assumed;
+    do {
+        assumed = old;
+        const double next = __longlong_as_double(assumed) + val;
+        old = atomicCAS(a, assumed, __double_as_longlong(next));
+    } while (assumed != old);
+    return __longlong_as_double(old);
+}
+#endif
 #include <cstdlib>
 #include <cstring>
 
@@ -484,7 +498,11 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
         }
         x_sum[(size_t) t * nb32 + b] = (float) s * dx;
         const int grp = b / bpg;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        strata_atomic_add_double_sm52(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
+#else
         atomicAdd(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
+#endif
     }
     __syncthreads();
     if (tid == 0) {

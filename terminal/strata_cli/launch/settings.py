@@ -449,14 +449,15 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
 
 
 def old_nvidia_cards(cards) -> list[dict]:
-    """The NVIDIA cards in `cards` with a compute capability from 6.0 to 7.0 (GTX 10, Titan Xp, P100, V100): a card dict's `arch` / `cc` as 61, "sm_70" or "6.1"."""
+    """The NVIDIA cards in `cards` with a compute capability from 5.0 to 7.0 (GTX 9, Tesla M40, GTX 10, Titan Xp, P100, V100): a card dict's
+    `arch` / `cc` as 52, "sm_70" or "6.1".  5.x is this fork's addition (the Tesla M40 runs the sm_52 source build, m40/README.md)."""
     import re
     out = []
     for c in cards or []:
         if str(c.get("vendor") or "nvidia").lower() not in ("nvidia", "cuda"):
             continue
         m = re.search(r"(\d)\.?(\d)\b", str(c.get("arch") or c.get("cc") or "").replace("sm_", ""))
-        if m and 60 <= int(m.group(1)) * 10 + int(m.group(2)) < 75:
+        if m and 50 <= int(m.group(1)) * 10 + int(m.group(2)) < 75:
             out.append(c)
     return out
 

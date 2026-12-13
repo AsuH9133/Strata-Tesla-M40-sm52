@@ -1,0 +1,96 @@
+name: Maxwell sm_52 compile
+
+# This fork's addition (m40/README.md): the Tesla M40 is compute capability 5.2, and every change that touches the CUDA sources can break it in
+# ways nothing else notices.  Two already did upstream: `atomicAdd(double*, double)` does not compile for sm_52 at all (the fork's CAS fallback in
+# engine/src/kernels/cuda/vhead_bitplane.cu), and device.cu refused to start below compute capability 6.0.  A plain `main` build cannot see either,
+# because its packages start at sm_60 / sm_75.
+#
+# So this job compiles the geometry the M40 profile actually runs (q4_lite, native experts) for sm_52 and NOTHING else, then checks the binary:
+#   - a construct that 5.x does not have fails the compile (that is the whole point of the job);
+#   - a kernel body that a `__CUDA_ARCH__` guard empties for 5.x passes the compile, so the artifact check keeps an eye on the cubin list instead.
+# No GPU: compile and link only, like backends.yml.  A GPU run of the same build is what docs/OLDER_GPUS.md and m40/README.md describe.
+
+on:
+  push:
+    branches: [main, m40-v0.2.29-sm52]
+    paths:
+      - .github/workflows/sm52.yml
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/third_party/**
+  pull_request:
+    paths:
+      - .github/workflows/sm52.yml
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/third_party/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sm52-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  sm52:
+    name: CUDA 12.9 sm_52, q4_lite (Tesla M40)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache
+          cmake --version | head -1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-cuda129-sm52-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
+          restore-keys: ccache-cuda129-sm52-
+      - name: Configure (cuda-compile preset, sm_52 only, q4_lite geometry)
+        run: |
+          nvcc --version | tail -2
+          cmake -S engine --preset cuda-compile -B build \
+            "-DCMAKE_CUDA_ARCHITECTURES=52-real" \
+            -DSTRATA_EXPERIMENTAL_SM60=ON \
+            -DSTRATA_GEOMETRY=q4_lite \
+            -DSTRATA_NATIVE_EXPERTS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+      - name: Build strata
+        run: cmake --build build --target strata -j "$(nproc)"
+      - name: The binary carries sm_52 code and nothing else
+        # A build that quietly fell back to another architecture would pass every other check here and fail on the card.  Every cubin must be
+        # sm_52; PTX may be there (a plain `52` in CMAKE_CUDA_ARCHITECTURES emits cubin + PTX, which is fine: a driver JITs sm_52 PTX into sm_52
+        # code), but no other PTX version may be, or a Maxwell card would be handed code compiled for a newer architecture.
+        run: |
+          set -o pipefail
+          archs="$(cuobjdump --list-elf build/strata | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+          echo "cubin architectures: ${archs:-<none>}"
+          if [ "$archs" != "sm_52" ]; then
+            echo "::error::expected sm_52 cubins only, found: ${archs:-<none>}"
+            exit 1
+          fi
+          ptx="$(cuobjdump --list-ptx build/strata 2>/dev/null | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+          echo "PTX architectures:   ${ptx:-<none>}"
+          if [ -n "$ptx" ] && [ "$ptx" != "sm_52" ]; then
+            echo "::error::the fatbin carries PTX for ${ptx}: a driver would JIT it for a card this build is not for"
+            exit 1
+          fi
+      - name: Cache statistics
+        run: ccache -s | head -8
