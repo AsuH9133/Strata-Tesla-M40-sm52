@@ -243,26 +243,8 @@ Build and run notes, the A/B switch benchmarks and the detailed Chinese write-up
 
 ## Acknowledgments · 致谢
 
-This fork stands on the work of many projects and people. Thank you to:
-本分支建立在众多项目和贡献者的工作之上，谨此致谢：
-
-- **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and its contributors — the upstream this fork is based on (MIT).
-  Niko1221 及贡献者的 **Strata** —— 本分支所基于的上游项目（MIT）。
-- The **[Qwen team](https://huggingface.co/Qwen)** for Qwen4-35B-A3B and Qwen3.8-Flash-Next, and **[Tencent Hunyuan](https://huggingface.co/tencent)** for Hy4-Flash.
-  **Qwen 团队**提供 Qwen4-35B-A3B 与 Qwen3.8-Flash-Next，**腾讯混元**提供 Hy4-Flash。
-- **[ISTA-DASLab](https://huggingface.co/ISTA-DASLab)** for the GSQ-RCO / Strata model packs, and **[Unsloth](https://huggingface.co/unsloth)** for GGUF quantizations.
-  **ISTA-DASLab** 提供 GSQ-RCO / Strata 模型包，**Unsloth** 提供 GGUF 量化。
-- **[UkisAI](https://huggingface.co/ukisai)** for Swift 1.5, **[agentionai](https://huggingface.co/agentionai)** for Gyro, and **Thinking Machines** for Inkling 2 Mini.
-  **UkisAI** 提供 Swift 1.5，**agentionai** 提供 Gyro，**Thinking Machines** 提供 Inkling 2 Mini。
-- **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT), whose parts Strata builds on, plus ideas from [Splash](https://github.com/incoai/splash), [ninfer](https://github.com/Neroued/ninfer) and [HyperQwen](https://github.com/syv-ai/HyperQwen).
-  **ggml / llama.cpp**（MIT），Strata 复用了其部分组件；并借鉴 [Splash](https://github.com/incoai/splash)、[ninfer](https://github.com/Neroued/ninfer) 和 [HyperQwen](https://github.com/syv-ai/HyperQwen) 的思路。
-- **[ModelScope / 魔塔](https://www.modelscope.cn)** for hosting the models used by the default download path.
-  **魔塔 ModelScope** 托管默认下载路径所用的模型。
-- **NVIDIA** (CUDA 12.x), the **CMake**, **Ninja** and **MSVC** toolchains used to build the sm_52 engine, and the **[Tauri](https://tauri.app)** desktop shell.
-  **NVIDIA**（CUDA 12.x）、用于编译 sm_52 引擎的 **CMake / Ninja / MSVC** 工具链，以及 **Tauri** 桌面外壳。
-
-Model files are not part of this repository; each model's own license applies. See [credits and licenses](docs/HOW_IT_WORKS.md#credits) for more detail.
-模型文件不在本仓库中，各自适用其原始许可证。更多细节见 [致谢与许可证](docs/HOW_IT_WORKS.md#credits)。
+This fork is based on **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and its contributors (MIT).
+本分支基于 Niko1221 及其贡献者的 **[Strata](https://github.com/Niko1221/Strata)**（MIT）。
 
 <a id="using-it"></a>
 
