@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#fork-work"><b>M40 build</b></a> · <a href="#models">Models</a> · <a href="#install">Install</a> ·
   <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> · <a href="#help">Help</a> ·
-  <a href="#acknowledgments">Acknowledgments</a> · <a href="#support-strata">Support</a>
+  <a href="#acknowledgments">Acknowledgments</a> · <a href="#chinese">中文说明</a> · <a href="#support-strata">Support</a>
 </p>
 
 <p align="center">
@@ -26,9 +26,7 @@
 > [!IMPORTANT]
 > **This fork: Strata for the Tesla M40 (Maxwell, sm_52).** Based on upstream `Niko1221/Strata` v0.2.30, this build adds a self-contained Windows x64 installer with a bundled sm_52 CUDA engine, ModelScope-first model downloads, and Qwen4 / picture-recognition fixes for Maxwell cards.
 >
-> **本仓库：面向 Tesla M40（Maxwell, sm_52）的 Strata 分支。** 基于上游 `Niko1221/Strata` v0.2.30，提供内置 sm_52 CUDA 引擎的 Windows x64 独立安装包、默认走魔塔（ModelScope）的模型下载，以及针对 Maxwell 显卡的 Qwen4 / 图片识别修复。
->
-> Download the M40 installer `Strata-M40_0.2.30_x64-setup.exe` from the [Releases](https://github.com/AsuH9133/Strata-Tesla-M40-sm52/releases) page. See [What this fork adds](#fork-work) · [在 Releases 页面下载 M40 安装包](#fork-work)。
+> Download the M40 installer `Strata-M40_0.2.30_x64-setup.exe` from the [Releases](https://github.com/AsuH9133/Strata-Tesla-M40-sm52/releases) page. See [What this fork adds](#fork-work) · [中文说明](#chinese).
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
@@ -186,65 +184,47 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 <a id="fork-work"></a>
 
-## What this fork adds · 本项目做的工作
+## What this fork adds
 
 This fork keeps upstream Strata v0.2.30 intact and adds support for one card upstream does not ship an engine for: the **Tesla M40** (Maxwell, compute capability 5.2, 24 GiB). Everything below is on top of upstream, with no change to the default path for other hardware.
 
-本分支在保留上游 Strata v0.2.30 的基础上，为一块上游不提供引擎的显卡——**Tesla M40**（Maxwell，算力 5.2，24 GiB）——补齐了支持。以下全部是在上游之上的增量，不改变其它硬件的默认路径。
-
-### 1. sm_52 engine · sm_52 引擎
+### 1. sm_52 engine
 
 - Lowered the runtime capability guard from 6.0 to 5.2 in `engine/src/core/device.cu`, so an sm_52 card is no longer rejected at startup.
-  将 `engine/src/core/device.cu` 的运行时算力门槛从 6.0 降到 5.2，启动不再拒绝 sm_52 显卡。
 - Added a CAS-based `atomicAdd(double)` fallback for `__CUDA_ARCH__ < 600` in `engine/src/kernels/cuda/vhead_bitplane.cu`. Maxwell has no native double atomics, so upstream cannot compile for sm_52 without this.
-  在 `engine/src/kernels/cuda/vhead_bitplane.cu` 为 `__CUDA_ARCH__ < 600` 增加基于 CAS 的 `atomicAdd(double)` 回退。Maxwell 没有原生 double 原子操作，缺少此补丁上游无法编译出 sm_52 引擎。
 - The exact diff is in [`m40-sm52-v029.patch`](m40/m40-sm52-v029.patch). Build scripts and an auto-detecting toolchain live in [`m40/`](m40/README.md).
-  精确改动见 `m40/m40-sm52-v029.patch`；构建脚本与自动探测工具链见 `m40/`。
 
-### 2. Self-contained Windows installer · 独立 Windows 安装包
+### 2. Self-contained Windows installer
 
 - `Strata-M40_0.2.30_x64-setup.exe` bundles the sm_52 engine directly (q4_lite geometry, native experts, built with CUDA 12.9), so no first-run engine download from an update feed is needed.
-  `Strata-M40_0.2.30_x64-setup.exe` 直接内置 sm_52 引擎（q4_lite 几何、native experts，CUDA 12.9 编译），无需首次启动时从更新源下载引擎。
 - The engine bundle also carries `strata-vision.exe` (the official CUDA 12 build) and the CUDA 12 / MSVC runtime DLLs it needs.
-  引擎包同时附带 `strata-vision.exe`（官方 CUDA 12 版本）及其所需的 CUDA 12 / MSVC 运行库。
 - The updater points at an HTTPS no-update endpoint, so the desktop shell starts cleanly on this build.
-  更新器指向 HTTPS 的 no-update 端点，该版本桌面外壳可正常启动。
 
-### 3. Maxwell-aware setup and downloads · Maxwell 识别与下载
+### 3. Maxwell-aware setup and downloads
 
 - Setup now treats the M40 as a runnable card (`setup.py`, `strata_mcp.py`, `catalog.py`, `settings.py`) while still refusing to install a ready-made sm_60/sm_70 engine — none of those contain sm_52 code.
-  安装逻辑现在把 M40 识别为可运行显卡（`setup.py`、`strata_mcp.py`、`catalog.py`、`settings.py`），同时仍拒绝安装现成的 sm_60/sm_70 引擎包——那些包里没有 sm_52 代码。
-- All model downloads default to **ModelScope (魔塔)**, so no Hugging Face proxy is needed. Qwen4, Hy4 and Ling32 source catalogs were switched, and the Hugging Face → ModelScope file mapping was relaxed.
-  所有模型下载默认走 **魔塔 ModelScope**，无需 Hugging Face 代理。已切换 Qwen4、Hy4、Ling32 源清单，并放宽 HF → 魔塔的文件映射。
+- All model downloads default to **ModelScope**, so no Hugging Face proxy is needed. Qwen4, Hy4 and Ling32 source catalogs were switched, and the Hugging Face → ModelScope file mapping was relaxed.
 - Qwen4's shape engine no longer waits on a GitHub feed: under this build it falls back to the bundled local q4_lite engine.
-  Qwen4 的形状引擎不再等待 GitHub feed：本版本回退到内置的本地 q4_lite 引擎。
 - The Qwen4 model buttons in the desktop app are enabled on Maxwell (`qwen4_fit.ENGINE_PICK` gained a Maxwell entry), so already-downloaded models can be loaded and new ones downloaded.
-  桌面端 Qwen4 模型按钮在 Maxwell 上可用（`qwen4_fit.ENGINE_PICK` 新增 Maxwell 项），已下载模型可加载、新模型可下载。
 
-### 4. Picture recognition · 图片识别
+### 4. Picture recognition
 
 - The bundled CPU picture reader enables Qwen4 image input (mmproj + `strata-vision.exe`), verified end to end: the vision path returns `SVE1` tokens for a supplied image.
-  内置的 CPU 图片读取器启用 Qwen4 图片输入（mmproj + `strata-vision.exe`），已端到端验证：给定图片时视觉路径返回 `SVE1` token。
 - A separately built sm_52 **Flash-Next** engine was verified to load Swift IQ2_XS packs, whose geometry the q4_lite engine could not read. This is an opt-in build path (`m40/build-flashnext-ninja.bat`), not part of the shipped installer.
-  另外编译并验证了 sm_52 的 **Flash-Next** 引擎，可加载 q4_lite 引擎无法读取的 Swift IQ2_XS 模型包。这是可选构建路径（`m40/build-flashnext-ninja.bat`），未包含在交付安装包中。
 
-### 5. Validation · 实测
+### 5. Validation
 
 Validated on one Tesla M40 24 GiB (Windows 10, driver 581.x, CUDA 12.9). Qwen4-35B-A3B Q4_K_S, q4_lite geometry, 131072 context, KV int8, MTP draft: decode **~40–45 tok/s**, prefill **~416–429 tok/s**; the CAS double-atomic fallback matched CPU double summation to a relative error of **8.3e-13**. A CI workflow (`.github/workflows/sm52.yml`) checks that every compiled cubin is sm_52, so a future upstream change cannot silently break this fork.
-在单块 Tesla M40 24 GiB（Windows 10，驱动 581.x，CUDA 12.9）上实测：Qwen4-35B-A3B Q4_K_S、q4_lite 几何、131072 上下文、KV int8、MTP 草稿，解码 **约 40–45 tok/s**，prefill **约 416–429 tok/s**；CAS double 原子回退与 CPU double 求和相对误差 **8.3e-13**。CI（`.github/workflows/sm52.yml`）检查每个 cubin 都是 sm_52，防止上游后续改动悄悄破坏本分支。
 
-**Hardware limits · 硬件边界:** DFlash2 drafting, tensor-core kernels, the GPU vision encoder and multi-GPU model splitting are unavailable on Maxwell and fall back explicitly. CUDA 13 does not generate code for Maxwell, so this fork must be built with CUDA 12.
-**硬件边界：** DFlash2 草稿、tensor core 内核、GPU 视觉编码器和多卡模型切分在 Maxwell 上不可用，会显式回退。CUDA 13 不再为 Maxwell 生成代码，本分支必须用 CUDA 12 编译。
+**Hardware limits:** DFlash2 drafting, tensor-core kernels, the GPU vision encoder and multi-GPU model splitting are unavailable on Maxwell and fall back explicitly. CUDA 13 does not generate code for Maxwell, so this fork must be built with CUDA 12.
 
-Build and run notes, the A/B switch benchmarks and the detailed Chinese write-up are in [`m40/`](m40/README.md).
-构建与运行说明、A/B 开关基准和详细中文文档见 [`m40/`](m40/README.md)。
+Build and run notes, the A/B switch benchmarks and the detailed write-up are in [`m40/`](m40/README.md).
 
 <a id="acknowledgments"></a>
 
-## Acknowledgments · 致谢
+## Acknowledgments
 
 This fork is based on **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and its contributors (MIT).
-本分支基于 Niko1221 及其贡献者的 **[Strata](https://github.com/Niko1221/Strata)**（MIT）。
 
 <a id="using-it"></a>
 
@@ -319,4 +299,48 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 <sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
 
 **Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
+
+---
+
+<a id="chinese"></a>
+
+## 中文说明：面向 Tesla M40 的 Strata 分支
+
+本仓库是上游 [Strata](https://github.com/Niko1221/Strata) v0.2.30 的一个分支，目标是为 **Tesla M40**（Maxwell 架构，算力 5.2，24 GiB 显存）提供可用的 Strata。上游不为这块显卡提供引擎，以下内容均是在上游之上的增量，不改变其它硬件的默认路径。
+
+### 一、sm_52 引擎
+
+- 在 `engine/src/core/device.cu` 中，把运行时算力门槛从 6.0 降到 5.2，启动不再拒绝 sm_52 显卡。
+- 在 `engine/src/kernels/cuda/vhead_bitplane.cu` 中，为 `__CUDA_ARCH__ < 600` 增加基于 CAS 的 `atomicAdd(double)` 回退。Maxwell 没有原生 double 原子操作，缺少此补丁则无法编译出 sm_52 引擎。
+- 精确改动见 `m40/m40-sm52-v029.patch`；构建脚本与自动探测工具链见 `m40/`。
+
+### 二、独立 Windows 安装包
+
+- `Strata-M40_0.2.30_x64-setup.exe` 直接内置 sm_52 引擎（q4_lite 几何、native experts，CUDA 12.9 编译），无需首次启动时从更新源下载引擎。可在 [Releases](https://github.com/AsuH9133/Strata-Tesla-M40-sm52/releases) 页面下载。
+- 引擎包同时附带 `strata-vision.exe`（官方 CUDA 12 版本）及其所需的 CUDA 12 / MSVC 运行库。
+- 更新器指向 HTTPS 的 no-update 端点，该版本桌面外壳可正常启动。
+
+### 三、Maxwell 识别与下载
+
+- 安装逻辑现在把 M40 识别为可运行显卡（`setup.py`、`strata_mcp.py`、`catalog.py`、`settings.py`），同时仍拒绝安装现成的 sm_60/sm_70 引擎包——那些包里没有 sm_52 代码。
+- 所有模型下载默认走魔塔 ModelScope，无需 Hugging Face 代理。已切换 Qwen4、Hy4、Ling32 源清单，并放宽 HF → 魔塔的文件映射。
+- Qwen4 的形状引擎不再等待 GitHub feed：本版本回退到内置的本地 q4_lite 引擎。
+- 桌面端 Qwen4 模型按钮在 Maxwell 上可用（`qwen4_fit.ENGINE_PICK` 新增 Maxwell 项），已下载模型可加载、新模型可下载。
+
+### 四、图片识别
+
+- 内置的 CPU 图片读取器启用 Qwen4 图片输入（mmproj + `strata-vision.exe`），已端到端验证：给定图片时视觉路径返回 `SVE1` token。
+- 另外编译并验证了 sm_52 的 Flash-Next 引擎，可加载 q4_lite 引擎无法读取的 Swift IQ2_XS 模型包。这是可选构建路径（`m40/build-flashnext-ninja.bat`），未包含在交付安装包中。
+
+### 五、实测与硬件边界
+
+在单块 Tesla M40 24 GiB（Windows 10，驱动 581.x，CUDA 12.9）上实测：Qwen4-35B-A3B Q4_K_S、q4_lite 几何、131072 上下文、KV int8、MTP 草稿，解码约 40–45 tok/s，prefill 约 416–429 tok/s；CAS double 原子回退与 CPU double 求和相对误差 8.3e-13。CI（`.github/workflows/sm52.yml`）检查每个 cubin 都是 sm_52，防止上游后续改动悄悄破坏本分支。
+
+硬件边界：DFlash2 草稿、tensor core 内核、GPU 视觉编码器和多卡模型切分在 Maxwell 上不可用，会显式回退。CUDA 13 不再为 Maxwell 生成代码，本分支必须用 CUDA 12 编译。
+
+构建与运行说明、A/B 开关基准和详细中文文档见 `m40/`。
+
+### 致谢
+
+本分支基于 Niko1221 及其贡献者的 [Strata](https://github.com/Niko1221/Strata)（MIT）。
 
