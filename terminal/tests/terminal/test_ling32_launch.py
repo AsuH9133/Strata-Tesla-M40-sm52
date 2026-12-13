@@ -598,7 +598,7 @@ class FamilyData(unittest.TestCase):
             self.assertEqual([s["base"] for s in got], ["https://r2.example/x", src[0]["base"]])
         shipped = _json.loads(ling32_family.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(shipped["released"], True)                                                  # 0.2.25: the file in the repository is released
-        self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
+        self.assertEqual(shipped["sources"][0]["base"], "https://www.modelscope.cn/models/strata-engine/Ling-3.2-Air-Strata/resolve/master")
         self.assertEqual([s["base"] for s in ling32_family.sources(env={})], [shipped["sources"][0]["base"]])      # so the shipped source is offered by default
         self.assertTrue(ling32_family.released())
 
@@ -707,7 +707,7 @@ class FamilyData(unittest.TestCase):
             self.assertEqual(j.read_bytes(), b"xyz" * 20)
 
     def test_only_the_shipped_source_is_published_by_default(self):
-        hf = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"
+        hf = "https://www.modelscope.cn/models/strata-engine/Ling-3.2-Air-Strata/resolve/master"
         self.assertEqual([s["base"] for s in ling32_family.sources(env={})], [hf])        # released: the one prepared source, and nothing else
         got = ling32_family.sources(env={"STRATA_LING32_SOURCE": "https://example.invalid/m/"})
         self.assertEqual([s["base"] for s in got], ["https://example.invalid/m", hf])          # a source set by hand comes first
@@ -717,7 +717,7 @@ class FamilyData(unittest.TestCase):
         self.assertEqual([s["base"] for s in ling32_family.sources(env={}, cfg={"ling32_source": "ftp://x"})], [hf])    # a bad configured source adds nothing
         shipped = (Path(__file__).resolve().parents[2] / "data" / "ling32-sources.json").read_text(encoding="utf-8")
         self.assertIn('"released": true', shipped)                                         # the release switch: released (0.2.25), so the shipped sources are used
-        hf_base = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"       # the one prepared source: the (private until the release) Hugging Face repo, no key or other host
+        hf_base = "https://www.modelscope.cn/models/strata-engine/Ling-3.2-Air-Strata/resolve/master"    # the one prepared source: the public ModelScope mirror, no key or other host
         self.assertEqual(shipped.count(hf_base), 1)
         body = shipped.lower().replace(hf_base.lower(), "").replace('"http-parts"', "").replace('"note"', "")
         import json as _json

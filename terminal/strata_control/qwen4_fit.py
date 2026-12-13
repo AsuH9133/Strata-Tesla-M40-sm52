@@ -632,6 +632,10 @@ def build_of_model_name(model_name: str | None) -> str | None:
 #: toolkit of the engine package (12 or 13: CUDA 13 dropped Pascal and Volta).  `level`: "tested" (the model ran on it), "compiled" (the engine has code for it, never run with this model),
 #: "experimental" (an older card: slower plain kernels, no tensor cores), "unverified".  Strix Halo (gfx1151) and Intel Arc / Battlemage (SYCL) are tested and offered.
 ENGINE_PICK = (
+    #: M40 fork: Maxwell (sm_50/52, the Tesla M40) runs an engine built from source for sm_52 (m40/README.md).
+    #: Without this row engine_pick() returns supported=False, which makes the app set q4.engine_exists=false and
+    #: disable the Load / Download buttons for every Qwen4 build (NativeModels.tsx q4NoEngine).
+    {"key": "maxwell", "label": "GTX 900 / M40 (Maxwell)", "backend": "cuda", "arch": (50, 52), "cuda": 12, "level": "experimental"},
     {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
     {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
     {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "compiled"},

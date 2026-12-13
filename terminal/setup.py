@@ -220,13 +220,14 @@ def ms_answers(url: str, timeout: float = 12.0, sleep=time.sleep) -> bool:
 
 
 def model_source() -> str:
-    """"modelscope" or "huggingface".  ModelScope only when --source modelscope / STRATA_SOURCE=modelscope asks for it;
-    everything else (auto, a HF_ENDPOINT mirror chosen on purpose, #495) is Hugging Face.  Setup does not switch hosts
-    by itself (#908): ModelScope serves a repository's current files, not our pinned revision."""
+    """"modelscope" or "huggingface".  ModelScope when --source modelscope / STRATA_SOURCE=modelscope asks for it, or in the
+    desktop app (STRATA_CONTROL_INSTALL=1, the M40 build), which has no proxy and must not depend on huggingface.co being
+    reachable from mainland China: its bundled engine and pinned SHA-256 checks make either host safe.  Everything else
+    (auto, a HF_ENDPOINT mirror chosen on purpose, #495) is Hugging Face.  An explicit --source huggingface still wins."""
     choice, _why = source_setting()
     key = (choice, os.environ.get("HF_ENDPOINT") or "", ms_endpoint())
     if key not in _sources:
-        _sources[key] = "modelscope" if choice == "modelscope" else "huggingface"
+        _sources[key] = "modelscope" if (choice == "modelscope" or (CONTROL and choice != "huggingface")) else "huggingface"
     return _sources[key]
 
 
@@ -241,8 +242,15 @@ def source_home() -> Path:
 def source_setting() -> tuple[str, str]:
     """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
     (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
-    Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
-    return download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
+    Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source).
+
+    The desktop app (STRATA_CONTROL_INSTALL=1, the M40 build) defaults to modelscope instead of auto: it runs without a proxy, and every file it
+    downloads is checked against a pinned SHA-256, so ModelScope's current files are as safe as Hugging Face's pinned ones.  An explicit
+    --source / STRATA_SOURCE or a saved "Download source" setting is still honoured; only the untouched default changes."""
+    choice, why = download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
+    if CONTROL and why == "the default":                 # nothing chosen this run, nothing saved: default the app to the proxy-free host
+        return "modelscope", "the app's default (no proxy needed)"
+    return choice, why
 
 
 def source_hint(url: str) -> str:
@@ -267,9 +275,16 @@ def proxy_hint() -> str:
 
 
 def ms_file(url: str):
-    """(repo, path) when `url` is a Hugging Face file of a repository setup knows (HF_REVISIONS), else None."""
+    """(repo, path) when `url` is a Hugging Face file of a repository setup knows (HF_REVISIONS), else None.
+
+    In the desktop app (STRATA_CONTROL_INSTALL=1, the M40 build) every Hugging Face file maps to its ModelScope mirror: the app runs
+    without a proxy and the pinned SHA-256 check makes the two hosts interchangeable.  ModelScope answers only for the repositories it
+    actually holds (ms_answers in download()), so a mirror that does not exist simply falls back to Hugging Face.  The Terminal keeps the
+    narrower HF_REVISIONS list: it is explicit there and may be using an HF_ENDPOINT mirror of its own."""
     m = HF_FILE.match(url)
-    if m is None or m.group("repo") not in HF_REVISIONS:
+    if m is None:
+        return None
+    if m.group("repo") not in HF_REVISIONS and not CONTROL:
         return None
     return m.group("repo"), m.group("path")
 
@@ -2206,11 +2221,14 @@ def old_cuda12_card(arch) -> bool:
 
 
 def old_gpu_admitted(arch) -> bool:
-    """Is setup's install decision for this card a yes?  Pascal / Volta through the upstream opt-in; Maxwell never, because
-    no ready-made package holds sm_52 code and installing the sm_60 / sm_70 one would only fail at run time.  The screens and
-    `strata launch` ask the wider question through old_gpu_runnable: a M40 is a card this fork can drive, only not from a
-    package (m40/README.md builds it)."""
-    return sm60_card(arch) and experimental_sm60()
+    """Is setup's install decision for this card a yes?  Pascal / Volta through the upstream opt-in; Maxwell never in a
+    plain Terminal setup, because no ready-made package holds sm_52 code and installing the sm_60 / sm_70 one would only
+    fail at run time.  EXCEPTION (this fork): under Strata Control (the desktop app's STRATA_CONTROL_INSTALL=1 mode) no
+    package is installed at all -- the sm_52 engine ships inside the installer and is staged by installBundledEngine()
+    -- so a Maxwell card must be admitted here or the app's Download button dies at choose_gpus() with "none of your
+    GPUs can run Strata" (the model files are still downloaded; the engine already exists).  The screens and
+    `strata launch` ask the wider question through old_gpu_runnable: a M40 is a card this fork can drive."""
+    return (sm60_card(arch) and experimental_sm60()) or (CONTROL and maxwell_card(arch))
 
 
 def old_gpu_runnable(found, named=(), other=False):
@@ -8344,6 +8362,8 @@ def engine_exe(eng: Path) -> str:
     if SHAPE_ENGINE.get("local_exe"):
         return str(SHAPE_ENGINE["local_exe"])
     if SHAPE_ENGINE.get("shape"):
+        if bundled_shape_engine(SHAPE_ENGINE["shape"]) is not None:  # M40 desktop: the bundled q4_lite main engine is the shape engine; point the run config at it
+            return "component:strata-engine"
         from strata_control import shape_engine
         if SHAPE_ENGINE.get("program"):               # a component with two programs (strata-q4-lite): the one this model's source runs on
             return engine_component.program_reference(shape_engine.component_id(SHAPE_ENGINE["shape"]), SHAPE_ENGINE["program"])
@@ -10317,12 +10337,36 @@ def control_engine_step(gpu, vision):
     return llama, eng, meta, [], gpu, "none"
 
 
+def bundled_shape_engine(shape: str):
+    """The M40 desktop build carries ONE engine: a q4_lite-geometry `strata-engine` in components/engine (installed from the app's
+    engine-bundle, no network).  Upstream expects a Qwen4 `.strata` tier to run on a separate `strata-q4-lite` shape component fetched
+    from the signed GitHub feed; this build has no such component and no proxy, so reading that feed times out (#M40 download).  The
+    bundled engine has the same q4_lite geometry and runs the tiers on the main route (`--pack --native`, STRATA_QWEN4_ON_MAIN=1), so
+    it is a valid stand-in.  Returns that EngineComponent (its .root/.version/.backend are what setup needs) in CONTROL mode when the
+    local main engine can run qwen4exp, else None.  Never reads the network; the Terminal (CONTROL=0) keeps the upstream behaviour."""
+    if not CONTROL or not shape or shape != "q4_lite":
+        return None
+    try:
+        from strata_control import engine_component as EC
+        found = EC.resolve(full=False)
+        eng = Path(found.root)
+        if "qwen4exp" not in engine_families(eng):
+            return None
+        return found
+    except Exception:                                                # noqa: BLE001 - no local engine: fall through to the feed path
+        return None
+
+
 def shape_engine_fetch(a):
     """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
     once and kept (strata_control/shape_engine.py); the Strata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
     go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
     from strata_control import engine_component as EC, shape_engine
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
+    bundled = bundled_shape_engine(shape)                            # M40 desktop: use the bundled q4_lite main engine, never read the GitHub feed
+    if bundled is not None:
+        ok(f"engine: {bundled.root} ({bundled.version}, bundled q4_lite engine)")
+        return bundled
     name = shape_engine.shown(shape, title)                          # what a person reads: the model's title (shape_engine.USE_TITLE)
     from strata_cli import update_cmd
     source = update_cmd._feed_source(argparse.Namespace(feed=getattr(a, "feed", None)), EC.components_dir())
@@ -14025,6 +14069,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     ok(f"model: {fam['title']}")
     say(f"  Its license: {fam['license']}")
     backend = qwen4_backend(a, hip)
+    if bundled_shape_engine(qwen4_family.SHAPE) is not None:        # M40 desktop: the bundled q4_lite engine has no standalone host program (strata-q4-lite.exe); the .strata tiers must run on it through the main route (--pack --native, component:strata-engine)
+        os.environ[qwen4_family.QWEN4_ON_MAIN_ENV] = "1"
     qwen4_pick_engine(a, gpu, hip, backend)
     first = qwen4_engine_first(a, fam, gpu, hip, amd, cuda_tk, backend)
     if first is not None:

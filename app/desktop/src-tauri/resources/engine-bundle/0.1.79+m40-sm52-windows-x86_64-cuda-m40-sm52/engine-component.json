@@ -18,6 +18,11 @@
    "bytes": 119474176
   },
   {
+   "path": "strata-vision.exe",
+   "sha256": "8235d686bbb2f4490abc54e9339b848ed50a4e150f83a677080bcec1399f4b68",
+   "bytes": 1746944
+  },
+  {
    "path": "cublas64_12.dll",
    "sha256": "52ce5ba0ec5327d39be6021f0f9362d2ed4d64d7206f9b5afc06398d827b8e82",
    "bytes": 102518272
@@ -71,5 +76,5 @@
  "signature": null,
  "variant": "m40-sm52",
  "min_runtime": "0.1.46",
- "notes": "Tesla M40 (Maxwell sm_52) source build from the v0.2.30 sm52 fork; CUDA 12.9, q4_lite geometry, native experts."
+ "notes": "Tesla M40 (Maxwell sm_52) source build from the v0.2.30 sm52 fork; CUDA 12.9, q4_lite geometry, native experts. Includes the CPU picture reader (strata-vision.exe, official 0.1.73 CUDA12 build)."
 }

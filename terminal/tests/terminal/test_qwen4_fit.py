@@ -217,7 +217,9 @@ class EnginePick(unittest.TestCase):
             self.assertEqual(T.cuda_toolkit(cc), cuda)
         self.assertEqual(T.engine_pick("cuda", 61)["level"], "experimental")
         self.assertEqual(T.engine_pick("cuda", "86")["key"], "rtx30")           # setup hands a number or a string
-        self.assertFalse(T.engine_pick("cuda", 52)["supported"])               # Maxwell: nothing
+        # M40 fork: Maxwell runs the sm_52 source build, so it is offered (otherwise q4.engine_exists=false disables the app's Load/Download buttons)
+        self.assertEqual((T.engine_pick("cuda", 52)["key"], T.engine_pick("cuda", 52)["cuda"], T.engine_pick("cuda", 52)["supported"]), ("maxwell", 12, True))
+        self.assertEqual(T.cuda_toolkit(52), 12)
         self.assertFalse(T.engine_pick("cuda", None)["supported"])
 
     def test_amd_and_intel_classes(self):
