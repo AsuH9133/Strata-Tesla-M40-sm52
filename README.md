@@ -210,7 +210,7 @@ This fork keeps upstream Strata v0.2.30 intact and adds support for one card ups
 ### 4. Picture recognition
 
 - The bundled CPU picture reader enables Qwen4 image input (mmproj + `strata-vision.exe`), verified end to end: the vision path returns `SVE1` tokens for a supplied image.
-- A separately built sm_52 **Flash-Next** engine was verified to load Swift IQ2_XS packs, whose geometry the q4_lite engine could not read. This is an opt-in build path (`m40/build-flashnext-ninja.bat`), not part of the shipped installer.
+- The installer carries **two** sm_52 engines: the main Flash-Next engine serves Swift / Qwen3.8-Flash-Next packs, whose geometry the q4_lite engine cannot read, while a separate `strata-q4-lite` shape engine serves Qwen4-35B-A3B. Both were verified to start their models end to end; the Flash-Next build script is [`m40/build-flashnext-ninja.bat`](m40/build-flashnext-ninja.bat).
 
 ### 5. Validation
 

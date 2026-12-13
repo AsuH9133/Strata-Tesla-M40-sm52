@@ -10347,7 +10347,12 @@ def bundled_shape_engine(shape: str):
     if not CONTROL or not shape or shape != "q4_lite":
         return None
     try:
-        from strata_control import engine_component as EC
+        from strata_control import engine_component as EC, shape_engine as SE
+        try:
+            if SE.find(shape, full=False) is not None:            # the real shape component is installed: use upstream's own route
+                return None
+        except Exception:                                        # no shape component: fall through to the bundled stand-in
+            pass
         found = EC.resolve(full=False)
         eng = Path(found.root)
         if "qwen4exp" not in engine_families(eng):
@@ -10363,6 +10368,13 @@ def shape_engine_fetch(a):
     go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
     from strata_control import engine_component as EC, shape_engine
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
+    try:                                                             # M40: the bundled q4_lite shape engine needs no feed; prefer it when present
+        found = shape_engine.find(shape, full=False, title=title)
+    except Exception:                                                # no shape component installed yet
+        found = None
+    if found is not None:
+        ok(f"engine: {found.version} ({found.root}, bundled q4_lite shape engine)")
+        return found
     bundled = bundled_shape_engine(shape)                            # M40 desktop: use the bundled q4_lite main engine, never read the GitHub feed
     if bundled is not None:
         ok(f"engine: {bundled.root} ({bundled.version}, bundled q4_lite engine)")

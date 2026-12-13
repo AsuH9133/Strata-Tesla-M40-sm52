@@ -33,6 +33,83 @@ async function readManifest(folder) {
   } catch { return null; }
 }
 
+/** The manifest of an engine of one model shape (shapes/q4_lite/...): its id and "shape" must agree. */
+async function readShapeManifest(folder, shape) {
+  try {
+    const data = JSON.parse((await readFile(join(folder, MANIFEST), 'utf8')).replace(/^﻿/, ''));
+    const id = shape === 'inkling2' ? 'strata-inkling' : `strata-${shape.replaceAll('_', '-')}`;
+    if (!data || data.id !== id || data.shape !== shape || typeof data.version !== 'string'
+      || typeof data.platform !== 'string' || typeof data.backend !== 'string') return null;
+    if (!Array.isArray(data.files) || !data.files.length || typeof data.entrypoint !== 'string') return null;
+    return data;
+  } catch { return null; }
+}
+
+/**
+ * Install the model-shape engines that ship beside the main engine in the installer:
+ * <bundle>/shapes/<shape>/<package>/ -> <components>/shapes/<shape>/engine/<package>/.
+ * Qwen4-35B-A3B needs the q4_lite shape engine while Swift / Flash-Next models need the main engine: both
+ * are carried by the M40 installer and neither is fetched from the network on first run. Never throws.
+ */
+async function installBundledShapes({ bundleDir, components, platform, driver, backend, log }) {
+  let shapes;
+  try { shapes = await readdir(join(bundleDir, 'shapes'), { withFileTypes: true }); } catch { return; }
+  for (const shapeEntry of shapes) {
+    if (!shapeEntry.isDirectory() || shapeEntry.name.startsWith('.')) continue;
+    const shape = shapeEntry.name;
+    if (!/^[a-z][a-z0-9_]{1,21}$/.test(shape)) continue;
+    let packages;
+    try { packages = await readdir(join(bundleDir, 'shapes', shape), { withFileTypes: true }); } catch { continue; }
+    for (const entry of packages) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || !/^[\w.+-]+$/.test(entry.name)) continue;
+      const source = join(bundleDir, 'shapes', shape, entry.name);
+      const manifest = await readShapeManifest(source, shape);
+      if (!manifest) continue;
+      if (platform && manifest.platform !== platform) continue;
+      const wanted = Array.isArray(backend) ? backend : backend ? [backend] : [];
+      if (wanted.length && !wanted.includes(manifest.backend)) continue;
+      const need = manifest.min_driver?.nvidia;
+      if (driver && need && compareVersions(driver, need) < 0) continue;
+      if (!(await packageIsWhole(source, manifest, { deep: true }))) {
+        log(`bundled shape engine ${shape}/${entry.name}: it does not match its manifest`);
+        continue;
+      }
+      const engineRoot = join(components, 'shapes', shape, 'engine');
+      let newest = null;
+      try {
+        for (const installed of await readdir(engineRoot, { withFileTypes: true })) {
+          if (!installed.isDirectory() || installed.name.startsWith('.')) continue;
+          const other = await readShapeManifest(join(engineRoot, installed.name), shape);
+          if (!other || variantOf(other) !== variantOf(manifest)) continue;
+          if (!newest || compareVersions(other.version, newest.version) > 0) newest = other;
+        }
+      } catch { /* no shape engine folder yet */ }
+      if (newest && compareVersions(newest.version, manifest.version) >= 0 && !(await packageIsWhole(join(engineRoot, entry.name), manifest))) continue;
+      const temp = join(engineRoot, `.bundle-${entry.name}.tmp`);
+      try {
+        await rm(temp, { recursive: true, force: true });
+        await mkdir(temp, { recursive: true });
+        for (const item of [...manifest.files.map(f => f.path), MANIFEST]) {
+          const rel = plainRelative(item);
+          if (!rel) throw new Error('a path leaves the package');
+          const target = join(temp, ...rel.split('/'));
+          if (!resolve(target).startsWith(resolve(temp) + sep)) throw new Error('a path leaves the package');
+          await mkdir(dirname(target), { recursive: true });
+          await cloneOrCopyFile(join(source, ...rel.split('/')), target);
+        }
+        if (!(await packageIsWhole(temp, manifest, { deep: true }))) throw new Error('the copy does not match the manifest');
+        const finalFolder = join(engineRoot, entry.name);
+        if (newest) await rm(finalFolder, { recursive: true, force: true });
+        await rename(temp, finalFolder);
+        log(`bundled shape engine ${shape}/${entry.name}: installed`);
+      } catch (error) {
+        await rm(temp, { recursive: true, force: true }).catch(() => {});
+        log(`bundled shape engine ${shape}/${entry.name}: ${error?.message ?? String(error)}`);
+      }
+    }
+  }
+}
+
 function plainRelative(path) {
   if (typeof path !== 'string' || !path || path.startsWith('/') || path.startsWith('\\') || /^[a-z]:/i.test(path)) return null;
   const parts = path.split(/[\\/]/);
@@ -181,6 +258,7 @@ export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
 export async function installBundledEngine({ bundleDir, components, platform = null, log = () => {}, driver = undefined, backend = undefined } = {}) {
   try {
     if (!bundleDir || !components || !existsSync(bundleDir)) return { action: 'none' };
+    await installBundledShapes({ bundleDir, components, platform, driver, backend, log });   // shape engines (q4_lite) ship beside the main one
     let packages = [];
     for (const entry of await readdir(bundleDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
@@ -294,17 +372,31 @@ export async function removeVerifiedBundle({ bundleDir, components, log = () => 
     const packages = [];
     for (const entry of await readdir(bundleDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
+      if (entry.name === 'shapes') {
+        for (const shapeEntry of await readdir(join(bundleDir, 'shapes'), { withFileTypes: true })) {
+          if (!shapeEntry.isDirectory() || shapeEntry.name.startsWith('.')) continue;
+          for (const pkgEntry of await readdir(join(bundleDir, 'shapes', shapeEntry.name), { withFileTypes: true })) {
+            if (!pkgEntry.isDirectory() || pkgEntry.name.startsWith('.')) continue;
+            const folder = join(bundleDir, 'shapes', shapeEntry.name, pkgEntry.name);
+            packages.push({ folder, manifest: await readShapeManifest(folder, shapeEntry.name), name: pkgEntry.name, shape: shapeEntry.name });
+          }
+        }
+        continue;
+      }
       const folder = join(bundleDir, entry.name);
-      const manifest = await readManifest(folder);
-      packages.push({ folder, manifest, name: entry.name });
+      packages.push({ folder, manifest: await readManifest(folder), name: entry.name });
     }
     if (!packages.length) return { removed: false, reason: 'nothing in the bundle' };
-    const store = join(components, 'engine');
-    const stored = existsSync(store) ? (await readdir(store, { withFileTypes: true })).filter(e => e.isDirectory() && !e.name.startsWith('.')).map(e => join(store, e.name)) : [];
+    const storeOf = pkg => pkg.shape ? join(components, 'shapes', pkg.shape, 'engine') : join(components, 'engine');
+    const stores = new Map();
+    for (const pkg of packages) {
+      const store = storeOf(pkg);
+      if (!stores.has(store)) stores.set(store, existsSync(store) ? (await readdir(store, { withFileTypes: true })).filter(e => e.isDirectory() && !e.name.startsWith('.')).map(e => join(store, e.name)) : []);
+    }
     for (const pkg of packages) {
       if (!pkg.manifest) return keepBundle(log, `${pkg.name} has no readable manifest`);
       let found = false;
-      for (const candidate of stored) {
+      for (const candidate of stores.get(storeOf(pkg))) {
         const theirs = await readManifest(candidate);
         if (!theirs || theirs.version !== pkg.manifest.version || theirs.platform !== pkg.manifest.platform || theirs.backend !== pkg.manifest.backend
           || (theirs.variant ?? '') !== (pkg.manifest.variant ?? '') || (theirs.build_id ?? '') !== (pkg.manifest.build_id ?? '')) continue;
