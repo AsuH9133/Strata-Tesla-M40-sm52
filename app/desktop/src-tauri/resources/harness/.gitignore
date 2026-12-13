@@ -1,0 +1,4 @@
+# M40 build: the DeepSeek Harness (agent sessions) is not shipped in the M40 desktop build.
+# This folder exists only so Tauri's resource path resolves; chat/code do not need it.
+*
+!.gitignore
