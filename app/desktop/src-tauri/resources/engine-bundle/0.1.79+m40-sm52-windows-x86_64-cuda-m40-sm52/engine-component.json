@@ -9,33 +9,18 @@
   "sm_52"
  ],
  "min_driver": {},
- "build_id": "v0.2.30-sm52-local",
+ "build_id": "v0.2.31-sm52-local",
  "entrypoint": "strata.exe",
  "files": [
   {
    "path": "strata.exe",
-   "sha256": "986c3a60b3106195308e911df84bf6f5464d6121d84dfb0065046fd469060248",
-   "bytes": 118567936
+   "sha256": "9c7faf92b8e4a1656fec7442711b4b27dbfd9b5d880af38c9343b7ac7918a780",
+   "bytes": 120848896
   },
   {
-   "path": "strata-vision.exe",
-   "sha256": "8235d686bbb2f4490abc54e9339b848ed50a4e150f83a677080bcec1399f4b68",
-   "bytes": 1746944
-  },
-  {
-   "path": "cublas64_12.dll",
-   "sha256": "52ce5ba0ec5327d39be6021f0f9362d2ed4d64d7206f9b5afc06398d827b8e82",
-   "bytes": 102518272
-  },
-  {
-   "path": "cublasLt64_12.dll",
-   "sha256": "71705a7cf0923f4ab034d0d2620bbfc989ff669ac3d79f868b7a7c597ca559c5",
-   "bytes": 668673536
-  },
-  {
-   "path": "cudart64_12.dll",
-   "sha256": "760c38928bbe5759f7b31ed6692599eb7ec83cedd5702e84c2b72028a89837e1",
-   "bytes": 583680
+   "path": "BUILD.json",
+   "sha256": "ab40f44bd65baf34cbbb8eb3f829afce94676dd17ebb603e40c4463f90f9140d",
+   "bytes": 29
   },
   {
    "path": "MSVCP140.dll",
@@ -58,6 +43,26 @@
    "bytes": 49792
   },
   {
+   "path": "cublas64_12.dll",
+   "sha256": "52ce5ba0ec5327d39be6021f0f9362d2ed4d64d7206f9b5afc06398d827b8e82",
+   "bytes": 102518272
+  },
+  {
+   "path": "cublasLt64_12.dll",
+   "sha256": "71705a7cf0923f4ab034d0d2620bbfc989ff669ac3d79f868b7a7c597ca559c5",
+   "bytes": 668673536
+  },
+  {
+   "path": "cudart64_12.dll",
+   "sha256": "760c38928bbe5759f7b31ed6692599eb7ec83cedd5702e84c2b72028a89837e1",
+   "bytes": 583680
+  },
+  {
+   "path": "strata-vision.exe",
+   "sha256": "ccbda8e771cffbadc6abaa8d284803ed13f828c66e664784f946963312ca94b4",
+   "bytes": 833536
+  },
+  {
    "path": "licenses/microsoft-vc-runtime.txt",
    "sha256": "9dab7b9d53b93f073dfab997cb8eddd05efb4f7d9db700fbb1f7a2cdf68ce377",
    "bytes": 1298
@@ -76,5 +81,5 @@
  "signature": null,
  "variant": "m40-sm52",
  "min_runtime": "0.1.46",
- "notes": "Tesla M40 (Maxwell sm_52) Flash-Next geometry Strata engine; serves Swift / Qwen3.8-Flash-Next models. CUDA 12.9. Qwen4-35B-A3B runs on the separate strata-q4-lite shape engine."
+ "notes": "Tesla M40 (Maxwell sm_52) Flash-Next geometry Strata engine; serves Swift / Qwen3.8-Flash-Next models. CUDA 12.9. Qwen4 runs on the separate strata-q4-lite shape engine. Rebuilt from 0.2.31."
 }
