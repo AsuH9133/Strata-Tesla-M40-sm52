@@ -409,7 +409,8 @@ bool sm6x_device() {
         }
         cc[dev] = major;
     }
-    return cc[dev] == 6;
+    // M40 speedopt: allow sm_52 to reach the sm_6x prompt-attention kernels (vmad/prmt/shfl are sm_52-safe).
+    return cc[dev] == 6 || cc[dev] == 5;
 }
 
 }  // namespace

@@ -5380,7 +5380,8 @@ bool down_ws_on(const NativeExpertLayout& L) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = major == 6 && minor == 0 ? 2 : 1;
+        // M40 speedopt: allow sm_52 to use the staged down-ws rows (integer vmad/prmt, no sm_60-only ops).
+        per_dev[dev] = (major == 6 && minor == 0) || major == 5 ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -8141,7 +8142,8 @@ int exp_mode() {
         // Pascal GP100 (sm_60): mode 8 too, on by default (Tesla P100: bitwise equal on the model's layers, the down
         // projection 116 -> 94 us and IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call); STRATA_SM60_TABLE=0 keeps the CUDA layout
         const char* sm60 = std::getenv("STRATA_SM60_TABLE");
-        const bool p100 = major == 6 && minor == 0 && (sm60 == nullptr || std::atoi(sm60) != 0);
+        // M40 speedopt: measured +21% decode / +18% prompt on one M40 with IQ3_S; bitwise mode-8 layout.
+        const bool p100 = ((major == 6 && minor == 0) || major == 5) && (sm60 == nullptr || std::atoi(sm60) != 0);
         // Pascal with dp4a (sm_61): mode 8 as well, on by default (Tesla P40, native_expert_bench on the IQ3_S pack's
         // layers, an 18-group call at 2 tokens: IQ3_S 390 -> 255 us, IQ3_XXS 345 -> 252 us, IQ2_S 290 -> 238 us,
         // IQ4_XS 328 -> 261 us, bitwise equal); STRATA_SM61_TABLE=0 keeps the CUDA layout

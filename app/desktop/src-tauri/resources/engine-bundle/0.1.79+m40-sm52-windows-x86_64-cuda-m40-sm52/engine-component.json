@@ -9,13 +9,13 @@
   "sm_52"
  ],
  "min_driver": {},
- "build_id": "v0.2.31-sm52-local",
+ "build_id": "v0.2.32-sm52-local",
  "entrypoint": "strata.exe",
  "files": [
   {
    "path": "strata.exe",
-   "sha256": "9c7faf92b8e4a1656fec7442711b4b27dbfd9b5d880af38c9343b7ac7918a780",
-   "bytes": 120848896
+   "sha256": "9e13959e8abad01d9aca5820662cd4ca816af6622313190a2a91a42ba9f03192",
+   "bytes": 125743104
   },
   {
    "path": "BUILD.json",
@@ -81,5 +81,5 @@
  "signature": null,
  "variant": "m40-sm52",
  "min_runtime": "0.1.46",
- "notes": "Tesla M40 (Maxwell sm_52) Flash-Next geometry Strata engine; serves Swift / Qwen3.8-Flash-Next models. CUDA 12.9. Qwen4 runs on the separate strata-q4-lite shape engine. Rebuilt from 0.2.31."
+ "notes": "Tesla M40 (Maxwell sm_52) Flash-Next geometry Strata engine; serves Swift / Qwen3.8-Flash-Next models. CUDA 12.9. Qwen4 runs on the separate strata-q4-lite shape engine. Rebuilt from 0.2.32 with sm52 speedopt."
 }
