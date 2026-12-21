@@ -1,0 +1,7 @@
+{"label": "baseline", "prompt": "short", "round": 1, "prompt_tokens": 57, "completion_tokens": 94, "prompt_tps": 39.0, "decode_tps": 25.7, "draft_n": 80, "draft_accepted": 59, "hash": "9f1681510ad2e12f"}
+{"label": "baseline", "prompt": "short", "round": 2, "prompt_tokens": 57, "completion_tokens": 116, "prompt_tps": 39.2, "decode_tps": 26.4, "draft_n": 98, "draft_accepted": 73, "hash": "e12cc0e8f2da53ec"}
+{"label": "baseline", "prompt": "short", "round": 3, "prompt_tokens": 57, "completion_tokens": 87, "prompt_tps": 39.0, "decode_tps": 27.1, "draft_n": 74, "draft_accepted": 52, "hash": "aa55267e1dbe3c64"}
+{"label": "baseline", "prompt": "medium", "round": 1, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 75.9, "decode_tps": 25.1, "draft_n": 113, "draft_accepted": 80, "hash": "682e3ad3d2c4f07f"}
+{"label": "baseline", "prompt": "medium", "round": 2, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 38.3, "decode_tps": 26.6, "draft_n": 112, "draft_accepted": 77, "hash": "ed15f61b4dce5061"}
+{"label": "baseline", "prompt": "medium", "round": 3, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 38.9, "decode_tps": 24.4, "draft_n": 109, "draft_accepted": 69, "hash": "0ac574b2b8861b9e"}
+SUMMARY [{"label": "baseline", "prompt": "short", "decode_median": 26.4, "prompt_median": 39.0, "hashes": 3}, {"label": "baseline", "prompt": "medium", "decode_median": 25.1, "prompt_median": 38.9, "hashes": 3}]

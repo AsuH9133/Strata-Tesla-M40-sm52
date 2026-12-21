@@ -1,0 +1,41 @@
+=== SWITCH SCORES_THREAD=1 ===
+{"label": "SCORES_THREAD", "prompt": "short", "round": 1, "prompt_tokens": 57, "completion_tokens": 88, "prompt_tps": 41.7, "decode_tps": 24.8, "draft_n": 75, "draft_accepted": 55, "hash": "a06e4f62e41d17eb"}
+{"label": "SCORES_THREAD", "prompt": "short", "round": 2, "prompt_tokens": 57, "completion_tokens": 94, "prompt_tps": 38.9, "decode_tps": 25.3, "draft_n": 91, "draft_accepted": 56, "hash": "a8771e9febd16300"}
+{"label": "SCORES_THREAD", "prompt": "short", "round": 3, "prompt_tokens": 57, "completion_tokens": 84, "prompt_tps": 39.1, "decode_tps": 26.6, "draft_n": 80, "draft_accepted": 52, "hash": "a03b27afd671172d"}
+{"label": "SCORES_THREAD", "prompt": "medium", "round": 1, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 128.5, "decode_tps": 23.6, "draft_n": 123, "draft_accepted": 72, "hash": "75e58fdb9d8fd276"}
+{"label": "SCORES_THREAD", "prompt": "medium", "round": 2, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 38.8, "decode_tps": 24.5, "draft_n": 121, "draft_accepted": 72, "hash": "94079f07f22df9b1"}
+{"label": "SCORES_THREAD", "prompt": "medium", "round": 3, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 38.8, "decode_tps": 26.3, "draft_n": 109, "draft_accepted": 73, "hash": "94079f07f22df9b1"}
+SUMMARY [{"label": "SCORES_THREAD", "prompt": "short", "decode_median": 25.3, "prompt_median": 39.1, "hashes": 3}, {"label": "SCORES_THREAD", "prompt": "medium", "decode_median": 24.5, "prompt_median": 38.8, "hashes": 2}]
+=== SWITCH SCORES_HALVE=1 ===
+{"label": "SCORES_HALVE", "prompt": "short", "round": 1, "prompt_tokens": 57, "completion_tokens": 88, "prompt_tps": 41.7, "decode_tps": 24.1, "draft_n": 77, "draft_accepted": 54, "hash": "a06e4f62e41d17eb"}
+{"label": "SCORES_HALVE", "prompt": "short", "round": 2, "prompt_tokens": 57, "completion_tokens": 81, "prompt_tps": 39.3, "decode_tps": 28.7, "draft_n": 63, "draft_accepted": 49, "hash": "073a52290cb891e9"}
+{"label": "SCORES_HALVE", "prompt": "short", "round": 3, "prompt_tokens": 57, "completion_tokens": 116, "prompt_tps": 39.3, "decode_tps": 28.2, "draft_n": 102, "draft_accepted": 74, "hash": "e12cc0e8f2da53ec"}
+{"label": "SCORES_HALVE", "prompt": "medium", "round": 1, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 128.7, "decode_tps": 25.0, "draft_n": 114, "draft_accepted": 74, "hash": "0404cc21aaa5e1bc"}
+{"label": "SCORES_HALVE", "prompt": "medium", "round": 2, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 39.0, "decode_tps": 25.9, "draft_n": 117, "draft_accepted": 76, "hash": "e3154dfe631aed7a"}
+{"label": "SCORES_HALVE", "prompt": "medium", "round": 3, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 38.9, "decode_tps": 27.6, "draft_n": 104, "draft_accepted": 75, "hash": "3c833e277fa90c9d"}
+SUMMARY [{"label": "SCORES_HALVE", "prompt": "short", "decode_median": 28.2, "prompt_median": 39.3, "hashes": 3}, {"label": "SCORES_HALVE", "prompt": "medium", "decode_median": 25.9, "prompt_median": 39.0, "hashes": 3}]
+=== SWITCH TOPK_SPLIT=1 ===
+{"label": "TOPK_SPLIT", "prompt": "short", "round": 1, "prompt_tokens": 57, "completion_tokens": 88, "prompt_tps": 41.8, "decode_tps": 24.9, "draft_n": 75, "draft_accepted": 55, "hash": "a06e4f62e41d17eb"}
+{"label": "TOPK_SPLIT", "prompt": "short", "round": 2, "prompt_tokens": 57, "completion_tokens": 94, "prompt_tps": 39.1, "decode_tps": 25.4, "draft_n": 91, "draft_accepted": 56, "hash": "a8771e9febd16300"}
+{"label": "TOPK_SPLIT", "prompt": "short", "round": 3, "prompt_tokens": 57, "completion_tokens": 84, "prompt_tps": 39.1, "decode_tps": 26.7, "draft_n": 80, "draft_accepted": 52, "hash": "a03b27afd671172d"}
+{"label": "TOPK_SPLIT", "prompt": "medium", "round": 1, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 128.4, "decode_tps": 24.0, "draft_n": 122, "draft_accepted": 73, "hash": "75e58fdb9d8fd276"}
+{"label": "TOPK_SPLIT", "prompt": "medium", "round": 2, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 39.0, "decode_tps": 26.1, "draft_n": 102, "draft_accepted": 70, "hash": "0ac574b2b8861b9e"}
+{"label": "TOPK_SPLIT", "prompt": "medium", "round": 3, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 39.0, "decode_tps": 26.0, "draft_n": 112, "draft_accepted": 74, "hash": "2ae963e9f63319d4"}
+SUMMARY [{"label": "TOPK_SPLIT", "prompt": "short", "decode_median": 25.4, "prompt_median": 39.1, "hashes": 3}, {"label": "TOPK_SPLIT", "prompt": "medium", "decode_median": 26.0, "prompt_median": 39.0, "hashes": 3}]
+=== SWITCH FUSE_WAIT=2 ===
+{"label": "FUSE_WAIT", "prompt": "short", "round": 1, "prompt_tokens": 57, "completion_tokens": 88, "prompt_tps": 41.8, "decode_tps": 24.9, "draft_n": 75, "draft_accepted": 55, "hash": "a06e4f62e41d17eb"}
+{"label": "FUSE_WAIT", "prompt": "short", "round": 2, "prompt_tokens": 57, "completion_tokens": 94, "prompt_tps": 39.1, "decode_tps": 25.4, "draft_n": 91, "draft_accepted": 56, "hash": "a8771e9febd16300"}
+{"label": "FUSE_WAIT", "prompt": "short", "round": 3, "prompt_tokens": 57, "completion_tokens": 84, "prompt_tps": 39.1, "decode_tps": 26.7, "draft_n": 80, "draft_accepted": 52, "hash": "a03b27afd671172d"}
+{"label": "FUSE_WAIT", "prompt": "medium", "round": 1, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 128.5, "decode_tps": 23.7, "draft_n": 123, "draft_accepted": 72, "hash": "75e58fdb9d8fd276"}
+{"label": "FUSE_WAIT", "prompt": "medium", "round": 2, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 39.1, "decode_tps": 24.5, "draft_n": 121, "draft_accepted": 72, "hash": "94079f07f22df9b1"}
+{"label": "FUSE_WAIT", "prompt": "medium", "round": 3, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 39.1, "decode_tps": 26.3, "draft_n": 109, "draft_accepted": 73, "hash": "94079f07f22df9b1"}
+SUMMARY [{"label": "FUSE_WAIT", "prompt": "short", "decode_median": 25.4, "prompt_median": 39.1, "hashes": 3}, {"label": "FUSE_WAIT", "prompt": "medium", "decode_median": 24.5, "prompt_median": 39.1, "hashes": 2}]
+=== SWITCH QIL=1 ===
+{"label": "QIL", "prompt": "short", "round": 1, "prompt_tokens": 57, "completion_tokens": 88, "prompt_tps": 41.7, "decode_tps": 23.9, "draft_n": 77, "draft_accepted": 54, "hash": "a06e4f62e41d17eb"}
+{"label": "QIL", "prompt": "short", "round": 2, "prompt_tokens": 57, "completion_tokens": 81, "prompt_tps": 39.0, "decode_tps": 28.6, "draft_n": 63, "draft_accepted": 49, "hash": "073a52290cb891e9"}
+{"label": "QIL", "prompt": "short", "round": 3, "prompt_tokens": 57, "completion_tokens": 116, "prompt_tps": 38.9, "decode_tps": 28.0, "draft_n": 102, "draft_accepted": 74, "hash": "e12cc0e8f2da53ec"}
+{"label": "QIL", "prompt": "medium", "round": 1, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 128.8, "decode_tps": 24.9, "draft_n": 114, "draft_accepted": 74, "hash": "0404cc21aaa5e1bc"}
+{"label": "QIL", "prompt": "medium", "round": 2, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 38.9, "decode_tps": 25.9, "draft_n": 117, "draft_accepted": 76, "hash": "e3154dfe631aed7a"}
+{"label": "QIL", "prompt": "medium", "round": 3, "prompt_tokens": 328, "completion_tokens": 128, "prompt_tps": 39.0, "decode_tps": 27.6, "draft_n": 104, "draft_accepted": 75, "hash": "3c833e277fa90c9d"}
+SUMMARY [{"label": "QIL", "prompt": "short", "decode_median": 28.0, "prompt_median": 39.0, "hashes": 3}, {"label": "QIL", "prompt": "medium", "decode_median": 25.9, "prompt_median": 39.0, "hashes": 3}]
+SWEEP_DONE

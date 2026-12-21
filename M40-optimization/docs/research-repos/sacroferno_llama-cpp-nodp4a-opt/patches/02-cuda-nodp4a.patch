@@ -1,0 +1,1324 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index beb8779..cbcd687 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -982,7 +982,10 @@ template <int DV, int ncols1, int ncols2>
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
++    // column_invariant: the split of K/V over blocks is chosen for one query column, so that a column's result does not
++    // depend on how many columns are processed together (kernels whose columns repeat the single-column arithmetic)
++    const bool column_invariant = false
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1209,8 +1212,9 @@ void launch_fattn(
+         const int blocks_per_wave = nsm * max_blocks_per_sm;
+         int nwaves_best = 0;
+         int efficiency_percent_best = 0;
++        const int ntiles_pb = column_invariant ? ntiles_dst / ntiles_x : ntiles_dst;
+         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
++            const int nblocks_total = ntiles_pb * parallel_blocks_test;
+             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-dec-nodp4a.cuh b/ggml/src/ggml-cuda/fattn-dec-nodp4a.cuh
+new file mode 100644
+index 0000000..508fa86
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-dec-nodp4a.cuh
+@@ -0,0 +1,314 @@
++#pragma once
++// Single-token (decode) attention for NVIDIA GPUs without __dp4a (compute capability < 6.1, e.g. Maxwell),
++// K/V cache in q8_0 (or f16).
++//
++// Principle: decode attention is bound by reading the K/V cache, so every byte must be read once and the arithmetic
++// must stay below the memory time:
++//   - one block serves all G query heads that share a K/V head (GQA): a K/V row is read once, not G times;
++//   - the K/V length is split over blocks (parallel_blocks of launch_fattn), partial results are merged by the
++//     generic flash_attn_combine_results (same (max, sum) meta convention, natural-log units);
++//   - int8 values are converted in registers (byte permute into a float mantissa) and multiplied with fp32 Q by FMA:
++//     no emulated dp4a, and Q is not requantized to q8_1;
++//   - a warp takes P = 32/G rows per step; the P*G dot products are reduced with a transposing butterfly, after which
++//     lane j owns score (row j/G, head j%G): one exp per lane per step instead of P*G.
++// A lane holds E = D/32 consecutive dims of a row. Scores are kept in log2 units (Q pre-scaled by log2(e)).
++// Self-contained (byte offsets of the ggml block layouts), so the same code can be tested outside ggml.
++
++#include <cfloat>
++#include <cstdint>
++#include <cuda_fp16.h>
++
++namespace fattn_dec_nodp4a {
++
++constexpr float LOG2E = 1.4426950408889634f;
++constexpr float LN2   = 0.6931471805599453f;
++constexpr float MAX_OFFSET = 3.0f; // headroom of the running max, log2 units (= FATTN_KQ_MAX_OFFSET of ggml)
++
++enum kv_type { KV_Q8_0, KV_F16 };
++
++// signed byte k of w as float, exactly: the biased byte becomes the low mantissa byte of 2^23
++static __device__ __forceinline__ float i8_to_f(uint32_t w_biased, int k) {
++    return __int_as_float((int) __byte_perm(w_biased, 0x4B000000u, 0x7540u | (uint32_t) k)) - 8388736.0f;
++}
++
++// Raw registers of a lane's E values of one row and the row-part scale. Rows start 4-byte aligned (checked on the
++// host), so where a lane's bytes sit inside a row depends on the lane only and is computed once (struct lanepos).
++template <kv_type T, int E> struct row_part;
++
++template <int E> struct row_part<KV_Q8_0, E> {
++    struct lanepos {
++        int off_d, off_w; uint32_t sh;
++        __device__ __forceinline__ explicit lanepos(int lane) {
++            const int i0 = lane*E;                     // first dim of the lane
++            off_d = (i0/32)*34;                        // q8_0 block: half d, then 32 int8
++            const int off_q = off_d + 2 + i0 % 32;     // only 2-byte aligned
++            off_w = off_q & ~3;
++            sh = 8u * (uint32_t) (off_q & 3);
++        }
++    };
++    uint32_t w[E/4];
++    float d;
++    __device__ __forceinline__ void load(const char * row, const lanepos & L) {
++        d = __half2float(__ldg((const __half *) (row + L.off_d)));
++        const uint32_t * q = (const uint32_t *) (row + L.off_w);
++        // E bytes starting sh/8 bytes into word 0: word E/4 holds wanted bytes only if sh != 0. Reading it otherwise
++        // would touch bytes past the lane's data, past the row end for the lane holding the row's last bytes
++        // (and past the buffer end for the last row of the cache).
++        uint32_t r[E/4 + 1];
++#pragma unroll
++        for (int i = 0; i < E/4; ++i) {
++            r[i] = __ldg(q + i);
++        }
++        r[E/4] = L.sh ? __ldg(q + E/4) : 0u;
++#pragma unroll
++        for (int i = 0; i < E/4; ++i) {
++            w[i] = __funnelshift_r(r[i], r[i + 1], L.sh);
++        }
++    }
++    __device__ __forceinline__ void values(float (&v)[E]) const {
++#pragma unroll
++        for (int i = 0; i < E/4; ++i) {
++            const uint32_t b = w[i] ^ 0x80808080u;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                v[4*i + k] = i8_to_f(b, k);
++            }
++        }
++    }
++};
++
++template <int E> struct row_part<KV_F16, E> {
++    struct lanepos {
++        int off;
++        __device__ __forceinline__ explicit lanepos(int lane) : off(lane*E*2) {}
++    };
++    uint32_t w[E/2];
++    float d;
++    __device__ __forceinline__ void load(const char * row, const lanepos & L) {
++        const uint32_t * p = (const uint32_t *) (row + L.off);
++#pragma unroll
++        for (int i = 0; i < E/2; ++i) {
++            w[i] = __ldg(p + i);
++        }
++        d = 1.0f;
++    }
++    __device__ __forceinline__ void values(float (&v)[E]) const {
++#pragma unroll
++        for (int i = 0; i < E/2; ++i) {
++            const float2 f = __half22float2(*(const __half2 *) &w[i]);
++            v[2*i] = f.x; v[2*i + 1] = f.y;
++        }
++    }
++};
++
++// Transposing butterfly: lane j ends with the warp sum of value j (32 values per lane in, 1 out).
++// One step per template level, so that every register index is a compile-time constant: with a runtime step size
++// the compiler keeps the loop and emulates the indexing with predicated moves.
++// The select is done on values with a bit mask for the same reason.
++template <int N>
++static __device__ __forceinline__ void butterfly_step(float (&x)[32], int lane) {
++    const uint32_t up = (lane & N) ? 0xFFFFFFFFu : 0u;
++#pragma unroll
++    for (int i = 0; i < N; ++i) {
++        const uint32_t a = __float_as_uint(x[i]), b = __float_as_uint(x[i + N]);
++        const float send = __uint_as_float((a & up) | (b & ~up));
++        const float keep = __uint_as_float((b & up) | (a & ~up));
++        x[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, N);
++    }
++    if constexpr (N > 1) {
++        butterfly_step<N/2>(x, lane);
++    }
++}
++
++static __device__ __forceinline__ float reduce_transpose(float (&x)[32], int lane) {
++    butterfly_step<16>(x, lane);
++    return x[0];
++}
++
++// Kernel with the signature of ggml's fattn_kernel_t. Grid: x = query column, y = parallel blocks over K/V,
++// z = K/V head * sequence. Block: NW warps. Every column repeats the arithmetic of a single query (a few columns, e.g.
++// a token and its draft tokens, get the results of single-token steps when the K/V split does not depend on the
++// number of columns: launch_fattn column_invariant).
++template <int D, int G, int NW, kv_type TK, kv_type TV>
++__launch_bounds__(NW*32, 1)
++static __global__ void attend(
++        const char * Q, const char * K, const char * V, const char * mask, const char * sinks,
++        const int * KV_max, const int * KV_rows, float * dst, float2 * dst_meta,
++        const float scale, const float max_bias, const float m0, const float m1, const uint32_t n_head_log2,
++        const float logit_softcap,
++        const int32_t ne00, const uint3 ne01, const int32_t ne02, const int32_t ne03,
++                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
++        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
++                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
++                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
++                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
++                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
++    constexpr int E = D/32;  // dims per lane
++    constexpr int P = 32/G;  // rows per warp step
++    constexpr int T = NW*P;  // rows per block step
++    static_assert(D % 32 == 0 && (E == 4 || E == 8), "D must be 128 or 256");
++    static_assert(32 % G == 0 && P*G == 32, "G must divide 32");
++
++    const int lane = threadIdx.x;
++    const int warp = threadIdx.y;
++    const int ic       = blockIdx.x;  // query column
++    const int sequence = blockIdx.z / ne12;
++    const int kv_head  = blockIdx.z - sequence*ne12;
++    const int head0    = kv_head*G;
++
++    K += nb13*sequence + (int64_t) nb12*kv_head;
++    V += nb23*sequence + (int64_t) nb22*kv_head;
++    const half * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33) + (int64_t) nb31*ic) : nullptr;
++
++    // Q of the G heads, this lane's dims, in log2 units
++    float q[G][E];
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++        const float * Qg = (const float *) (Q + (int64_t) nb03*sequence + (int64_t) nb02*(head0 + g) + (int64_t) nb01*ic);
++#pragma unroll
++        for (int e = 0; e < E; ++e) {
++            q[g][e] = Qg[lane*E + e] * (scale*LOG2E);
++        }
++    }
++
++    float acc[G][E];
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++#pragma unroll
++        for (int e = 0; e < E; ++e) {
++            acc[g][e] = 0.0f;
++        }
++    }
++    // lane j keeps the running max and sum of head j % G (identical in all lanes of that head)
++    float m_own = -FLT_MAX/2.0f;
++    float l_own = 0.0f;
++    const int g_own = lane % G;
++    const int p_own = lane / G;
++
++    const typename row_part<TK, E>::lanepos LK(lane);
++    const typename row_part<TV, E>::lanepos LV(lane);
++    const int k_end = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
++    const int k_first = blockIdx.y*T + warp*P;
++    const char * Kp = K + (int64_t) nb11*k_first; // row k0 of this warp; advanced by pointer increments
++    const char * Vp = V + (int64_t) nb21*k_first;
++    const int64_t K_step = (int64_t) nb11*(gridDim.y*T);
++    const int64_t V_step = (int64_t) nb21*(gridDim.y*T);
++    for (int k0 = k_first; k0 < k_end; k0 += gridDim.y*T, Kp += K_step, Vp += V_step) {
++        row_part<TK, E> kr[P];
++        row_part<TV, E> vr[P];
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++            kr[p].load(Kp + p*nb11, LK);
++        }
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++            vr[p].load(Vp + p*nb21, LV);
++        }
++
++        // partial dot products of this lane, value index p*G + g
++        float s[32];
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++            float kv[E];
++            kr[p].values(kv);
++#pragma unroll
++            for (int g = 0; g < G; ++g) {
++                float t = 0.0f;
++#pragma unroll
++                for (int e = 0; e < E; ++e) {
++                    t = fmaf(q[g][e], kv[e], t);
++                }
++                s[p*G + g] = t*kr[p].d;
++            }
++        }
++        float sc = reduce_transpose(s, lane); // score of (row p_own, head g_own)
++        if (maskh) {
++            sc += __half2float(maskh[k0 + p_own]) * LOG2E;
++        }
++
++        // running max per head: reduce over the lanes of the same head (lane bits above log2(G))
++        float mx = sc;
++#pragma unroll
++        for (int o = G; o < 32; o <<= 1) {
++            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
++        }
++        const float m_new = fmaxf(m_own, mx + MAX_OFFSET);
++        const float r_own = exp2f(m_own - m_new);
++        m_own = m_new;
++        const float w = exp2f(sc - m_new);
++        float wsum = w;
++#pragma unroll
++        for (int o = G; o < 32; o <<= 1) {
++            wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, o);
++        }
++        l_own = l_own*r_own + wsum;
++
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++            const float r = __shfl_sync(0xFFFFFFFFu, r_own, g);
++#pragma unroll
++            for (int e = 0; e < E; ++e) {
++                acc[g][e] *= r;
++            }
++        }
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++            float vv[E];
++            vr[p].values(vv);
++#pragma unroll
++            for (int g = 0; g < G; ++g) {
++                const float wp = __shfl_sync(0xFFFFFFFFu, w, p*G + g) * vr[p].d;
++#pragma unroll
++                for (int e = 0; e < E; ++e) {
++                    acc[g][e] = fmaf(wp, vv[e], acc[g][e]);
++                }
++            }
++        }
++    }
++
++    // merge the warps of the block
++    __shared__ float sm_acc[NW][G][D];
++    __shared__ float sm_m[NW][G];
++    __shared__ float sm_l[NW][G];
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++#pragma unroll
++        for (int e = 0; e < E; ++e) {
++            sm_acc[warp][g][lane*E + e] = acc[g][e];
++        }
++    }
++    if (lane < G) {
++        sm_m[warp][lane] = m_own;
++        sm_l[warp][lane] = l_own;
++    }
++    __syncthreads();
++
++    const int j_dst0 = (sequence*(int) ne01.z + ic)*ne02 + head0;
++    for (int idx = warp*32 + lane; idx < G*D; idx += NW*32) {
++        const int g = idx / D;
++        const int i = idx - g*D;
++        float mb = sm_m[0][g];
++#pragma unroll
++        for (int w2 = 1; w2 < NW; ++w2) {
++            mb = fmaxf(mb, sm_m[w2][g]);
++        }
++        float num = 0.0f, den = 0.0f;
++#pragma unroll
++        for (int w2 = 0; w2 < NW; ++w2) {
++            const float f = exp2f(sm_m[w2][g] - mb);
++            num = fmaf(f, sm_acc[w2][g][i], num);
++            den = fmaf(f, sm_l[w2][g], den);
++        }
++        const int j_dst = j_dst0 + g;
++        if (gridDim.y == 1) {
++            dst[(int64_t) j_dst*D + i] = num/den;
++        } else {
++            dst[((int64_t) j_dst*gridDim.y + blockIdx.y)*D + i] = num;
++            if (i == 0) {
++                dst_meta[(int64_t) j_dst*gridDim.y + blockIdx.y] = make_float2(mb*LN2, den);
++            }
++        }
++    }
++}
++
++} // namespace fattn_dec_nodp4a
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 5d7ebf9..e774d4a 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,5 +1,6 @@
+ #include "common.cuh"
+ #include "fattn-common.cuh"
++#include "fattn-dec-nodp4a.cuh"
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+@@ -514,7 +515,55 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+     return nullptr;
+ }
+ 
++// GPUs without __dp4a: attention of a few query tokens (one, or a token and its drafts) over a q8_0 K/V cache reads each
++// K/V row once for all heads of a GQA group and dequantizes in registers; every query column gets the result of a
++// single-token step (fattn-dec-nodp4a.cuh). Returns false if the case is not covered.
++template <int D, int G>
++static void ggml_cuda_flash_attn_ext_dec_nodp4a_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    constexpr int NW = 4;
++    constexpr int T  = NW*(32/G); // rows per block step
++    fattn_kernel_t kernel = fattn_dec_nodp4a::attend<D, G, NW, fattn_dec_nodp4a::KV_Q8_0, fattn_dec_nodp4a::KV_Q8_0>;
++    launch_fattn<D, 1, G>(ctx, dst, kernel, NW, 0, T, false, false, false, false, WARP_SIZE, false, /*column_invariant =*/ true);
++}
++
++static bool ggml_cuda_flash_attn_ext_dec_nodp4a(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A) {
++        return false;
++    }
++    float max_bias = 0.0f, logit_softcap = 0.0f;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    const int D = Q->ne[0];
++    const int gqa_ratio = Q->ne[2] / K->ne[2];
++    const auto aligned4 = [](const ggml_tensor * t) {
++        return (uintptr_t) t->data % 4 == 0 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0;
++    };
++    const bool covered = Q->ne[1] <= 4 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
++        (D == 128 || D == 256) && K->ne[0] == D && V->ne[0] == D && Q->ne[2] % K->ne[2] == 0 &&
++        (gqa_ratio == 4 || gqa_ratio == 8) && max_bias == 0.0f && logit_softcap == 0.0f &&
++        dst->src[4] == nullptr && dst->src[5] == nullptr && (!mask || mask->ne[2] == 1) &&
++        K->ne[1] % 32 == 0 && aligned4(K) && aligned4(V) && Q->nb[0] == sizeof(float);
++    if (!covered) {
++        return false;
++    }
++    if (D == 256) {
++        gqa_ratio == 4 ? ggml_cuda_flash_attn_ext_dec_nodp4a_case<256, 4>(ctx, dst) : ggml_cuda_flash_attn_ext_dec_nodp4a_case<256, 8>(ctx, dst);
++    } else {
++        gqa_ratio == 4 ? ggml_cuda_flash_attn_ext_dec_nodp4a_case<128, 4>(ctx, dst) : ggml_cuda_flash_attn_ext_dec_nodp4a_case<128, 8>(ctx, dst);
++    }
++    return true;
++}
++
+ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_cuda_flash_attn_ext_dec_nodp4a(ctx, dst)) {
++        return;
++    }
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ee28955..12228fb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -34,6 +34,8 @@
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmvf.cuh"
+ #include "ggml-cuda/mmvq.cuh"
++#include "ggml-cuda/mm-nodp4a.cuh"
++#include "ggml-cuda/mmv-nodp4a.cuh"
+ #include "ggml-cuda/moe-weighted-reduction.cuh"
+ #include "ggml-cuda/norm.cuh"
+ #include "ggml-cuda/opt-step-adamw.cuh"
+@@ -2212,6 +2214,38 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
+     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, x_up->ne[1], ncols, nchannels, device);
+ }
+ 
++// GPUs without __dp4a: k-quant weights times a batch of fp32 columns (more than the few-vector kernels of mmv-nodp4a.cuh
++// handle, a few hundred at most)
++// dequantize tiles of the weights in shared memory instead of the whole matrix in global memory before cuBLAS
++// (mm-nodp4a.cuh). Columns may span dims 1-3 of src1/dst when they are contiguous there. Returns false if not covered.
++static bool ggml_cuda_mul_mat_nodp4a(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const int type_id = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 : -1;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A || type_id < 0) {
++        return false;
++    }
++    const int64_t K = src0->ne[0], M = src0->ne[1];
++    const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
++    const bool cols_contiguous =
++        src1->nb[2] == src1->nb[1]*src1->ne[1] && src1->nb[3] == src1->nb[2]*src1->ne[2] &&
++        dst->nb[2]  == dst->nb[1]*dst->ne[1]   && dst->nb[3]  == dst->nb[2]*dst->ne[2];
++    const bool covered = src0->ne[2] == 1 && src0->ne[3] == 1 && K % mm_nodp4a::QK == 0 &&
++        N > mmv_nodp4a::MAX_N && N <= mm_nodp4a::MAX_N && M <= INT_MAX && K <= INT_MAX && cols_contiguous &&
++        src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++        (uintptr_t) src0->data % 16 == 0 && src0->nb[1] % 16 == 0 &&
++        (uintptr_t) src1->data % 16 == 0 && src1->nb[1] % 16 == 0 && dst->nb[1] % sizeof(float) == 0;
++    if (!covered) {
++        return false;
++    }
++    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++    const int S = mm_nodp4a::splits((int) M, (int) N, (int) K, nsm);
++    ggml_cuda_pool_alloc<float> partial(ctx.pool(), S > 1 ? (size_t) S*M*N : 1);
++    mm_nodp4a::launch(type_id, src0->data, (const float *) src1->data, (float *) dst->data, partial.get(), (int) M, (int) N, (int) K,
++                      src0->nb[1], src1->nb[1] / sizeof(float), dst->nb[1] / sizeof(float), nsm, ctx.stream());
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+@@ -2256,6 +2290,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return;
+     }
++    // GPUs without __dp4a: above the few-vector kernels of mmv-nodp4a.cuh the fp32-activation tile kernel replaces MMVQ,
++    // whose q8_1 activations can shift batch logits by up to ~0.6
++    if (ggml_cuda_mul_mat_nodp4a(ctx, src0, src1, dst)) {
++        return;
++    }
+     if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+         return;
+@@ -5087,7 +5126,8 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        static const bool graphs_pre_volta = getenv("GGML_CUDA_GRAPHS_PRE_VOLTA") != nullptr;  // measurement switch
++        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && !graphs_pre_volta) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+             }
+diff --git a/ggml/src/ggml-cuda/mm-nodp4a.cuh b/ggml/src/ggml-cuda/mm-nodp4a.cuh
+new file mode 100644
+index 0000000..9822221
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mm-nodp4a.cuh
+@@ -0,0 +1,333 @@
++#pragma once
++// Matrix-matrix product of k-quant weights and N fp32 columns (N of the order of 10-200: a batch of parallel
++// sequences or a short prompt) for NVIDIA GPUs without __dp4a (compute capability < 6.1, e.g. Maxwell).
++//
++// Principle: without dp4a the quantized MMQ path is not available and the generic path dequantizes the whole weight
++// matrix to fp32 in global memory before cuBLAS; for small N that write/read dominates (~70 ms per step for a 2B
++// model on a GTX 970). Here a tile of weights is dequantized once into shared memory and multiplied with all N
++// columns from shared memory by fp32 FMA (register blocking), so the weights are read once per column tile and are
++// never written back:
++//   - block tile BM rows x BN columns (BN = 16, 32 or 64 by the batch width), K step = one 32-weight sub-block of
++//     the 256-weight super-block, two shared-memory stages (the loads of step i+1 overlap the products of step i);
++//   - every thread accumulates 8 x 4 outputs in registers (32 FMA per 3 shared-memory loads);
++//   - when the tiles alone do not fill the GPU (e.g. 2048-row matrices), K is split over blocks and the partial
++//     sums are added by a second kernel in a fixed order (deterministic);
++//   - the weights are dequantized exactly as dequantize_block_q4_K/q5_K do (d*sc*q - dmin*m in fp32), only the
++//     order of the K summation differs from cuBLAS.
++// Self-contained (byte offsets of the ggml block layouts), so the same code can be tested outside ggml.
++
++#include <cstdint>
++#include <cuda_fp16.h>
++
++namespace mm_nodp4a {
++
++constexpr int QK = 256;  // super-block
++#ifndef MM_NODP4A_BK
++#define MM_NODP4A_BK 16
++#endif
++constexpr int BK = MM_NODP4A_BK;  // K step (weights): 16 or 32, see korder
++constexpr int NT = 128;  // threads per block
++constexpr int TM = 8, TN = 4;  // outputs per thread
++constexpr int MAX_N = 256;  // the ggml dispatch uses cuBLAS above (to be tuned by measurement)
++
++// Q4_K / Q5_K scale and min of sub-block s (0..7) from the three 32-bit words of scales[12]
++static __device__ __forceinline__ void k4_scale_min(int s, uint32_t u0, uint32_t u1, uint32_t u2, float & sc, float & m) {
++    const int c = s >> 1;
++    const uint32_t d  = c < 2 ? (u0 & 0x3F3F3F3Fu) : ((u2 & 0x0F0F0F0Fu) | ((u0 >> 2) & 0x30303030u));
++    const uint32_t mm = c < 2 ? (u1 & 0x3F3F3F3Fu) : (((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 >> 2) & 0x30303030u));
++    const int b = 16*(c & 1) + 8*(s & 1);
++    sc = (float) ((d >> b) & 0xFF);
++    m  = (float) ((mm >> b) & 0xFF);
++}
++
++// K order. A super-block of 256 weights holds sub-blocks s = 0..7 of 32 weights; sub-blocks 2j and 2j+1 share the
++// same 32 quant bytes (low and high nibbles; for Q5_K also the same qh bytes, bits 2j and 2j+1). A K step of BK
++// weights therefore takes BK/2 bytes at positions v..v+BK/2-1 of pair j and uses both nibbles: step position kk < BK/2
++// is weight 64j + v + kk (sub-block 2j), kk >= BK/2 is weight 64j + 32 + v + kk - BK/2 (sub-block 2j+1). Every quant
++// byte is read once; X is read in the same order. Only the order of the K summation differs from a plain loop.
++template <int BKT> struct korder {
++    static constexpr int H = BKT/2;          // bytes per step and row
++    static constexpr int SPP = 32/H;         // steps per pair of sub-blocks
++    static constexpr int SPB = QK/BKT;       // steps per super-block
++    int sb, j, v;                            // super-block, pair, byte position of step t
++    __device__ __forceinline__ korder(int t) : sb(t / SPB), j((t % SPB) / SPP), v(((t % SPB) % SPP)*H) {}
++    __device__ __forceinline__ int k(int kk) const { return sb*QK + 64*j + v + (kk < H ? kk : 32 + kk - H); }
++};
++
++// Raw bytes of WV weights of one row for one K step (WV/2 quant bytes, both nibbles), loaded one K step ahead
++// (registers); the super-block header is loaded only when the step enters a new super-block.
++template <int WV> struct rawq {
++    uint4    hd;            // d, dmin (half2), scales[12]
++    uint32_t q[WV/8];       // quant bytes
++    uint32_t qh[WV/8];      // Q5_K high-bit bytes (unused for Q4_K)
++};
++
++template <int NB> static __device__ __forceinline__ void load_bytes(const uint8_t * p, uint32_t (&w)[(NB + 3)/4]) {
++    if constexpr (NB == 4) {
++        w[0] = __ldg((const uint32_t *) p);
++    } else if constexpr (NB == 8) {
++        const uint2 v = __ldg((const uint2 *) p);
++        w[0] = v.x; w[1] = v.y;
++    } else {
++        static_assert(NB % 16 == 0, "quant byte load");
++#pragma unroll
++        for (int i = 0; i < NB/16; i++) {
++            const uint4 v = __ldg((const uint4 *) p + i);
++            w[4*i] = v.x; w[4*i + 1] = v.y; w[4*i + 2] = v.z; w[4*i + 3] = v.w;
++        }
++    }
++}
++
++// scale and min of sub-blocks 2j and 2j+1
++template <int WV> static __device__ __forceinline__ void pair_scales(const rawq<WV> & r, int j, float & d1, float & m1, float & d2, float & m2) {
++    float sc, m;
++    const float2 dm = __half22float2(*(const __half2 *) &r.hd.x);
++    k4_scale_min(2*j,     r.hd.y, r.hd.z, r.hd.w, sc, m); d1 = dm.x*sc; m1 = dm.y*m;
++    k4_scale_min(2*j + 1, r.hd.y, r.hd.z, r.hd.w, sc, m); d2 = dm.x*sc; m2 = dm.y*m;
++}
++
++struct q4_K {
++    static constexpr int bytes = 144;  // d, dmin, scales[12], qs[128]
++    // b: first byte (position in the pair), hdr: also load the super-block header
++    template <int WV> static __device__ __forceinline__ void load(const uint8_t * blk, int j, int b, bool hdr, rawq<WV> & r) {
++        if (hdr) {
++            r.hd = __ldg((const uint4 *) blk);
++        }
++        load_bytes<WV/2>(blk + 16 + 32*j + b, r.q);
++    }
++    // w[i], i < WV/2: low nibble of byte i (sub-block 2j); w[WV/2 + i]: high nibble (sub-block 2j+1)
++    template <int WV> static __device__ __forceinline__ void dequant(const rawq<WV> & r, int j, float (&w)[WV]) {
++        float d1, m1, d2, m2; pair_scales(r, j, d1, m1, d2, m2);
++#pragma unroll
++        for (int i = 0; i < WV/2; i++) {
++            const uint32_t q = r.q[i/4] >> (8*(i%4));
++            w[i]        = d1*(float) (q & 0xF) - m1;
++            w[WV/2 + i] = d2*(float) ((q >> 4) & 0xF) - m2;
++        }
++    }
++};
++
++struct q5_K {
++    static constexpr int bytes = 176;  // d, dmin, scales[12], qh[32], qs[128]
++    template <int WV> static __device__ __forceinline__ void load(const uint8_t * blk, int j, int b, bool hdr, rawq<WV> & r) {
++        if (hdr) {
++            r.hd = __ldg((const uint4 *) blk);
++        }
++        load_bytes<WV/2>(blk + 16 + b, r.qh);
++        load_bytes<WV/2>(blk + 48 + 32*j + b, r.q);
++    }
++    template <int WV> static __device__ __forceinline__ void dequant(const rawq<WV> & r, int j, float (&w)[WV]) {
++        float d1, m1, d2, m2; pair_scales(r, j, d1, m1, d2, m2);
++#pragma unroll
++        for (int i = 0; i < WV/2; i++) {
++            const uint32_t q = r.q[i/4] >> (8*(i%4)), h = r.qh[i/4] >> (8*(i%4) + 2*j);
++            w[i]        = d1*(float) ((q & 0xF) | ((h & 1) << 4)) - m1;
++            w[WV/2 + i] = d2*(float) (((q >> 4) & 0xF) | ((h & 2) << 3)) - m2;
++        }
++    }
++};
++
++template <int BN> struct tile {
++    static constexpr int NTB = BN == 16 ? 64 : NT;  // threads per block
++    static constexpr int TX = BN/TN;            // threads along the columns
++    static constexpr int TY = NTB/TX;           // threads along the rows
++    static constexpr int BM = TY*TM;            // 128, 128, 64 rows for BN 16, 32, 64
++    static constexpr int VPT = BM*BK/NTB;       // weights loaded per thread per K step
++    static constexpr int WV = VPT >= BK ? BK : VPT;     // per row part (at most one K step)
++    static constexpr int RPT = VPT >= BK ? VPT/BK : 1;  // rows per thread
++    static constexpr int XE = BK*BN/NTB;        // X floats per thread per K step
++};
++
++// D[n][m] = sum_k W[m][k] X[n][k] over the K steps of blockIdx.z; W: M rows of K/256 super-blocks (row stride ldw
++// bytes), X: N columns of K floats (column stride ldx floats). gridDim.z == 1: result to D (column stride ldd);
++// otherwise partial sums to P[z][n][m] (dense), added by reduce().
++template <typename T, int BN>
++static __global__ void __launch_bounds__(tile<BN>::NTB) mm(const uint8_t * __restrict__ W, const float * __restrict__ X, float * __restrict__ D,
++                                               float * __restrict__ P, const int M, const int N, const int K, const int ksteps,
++                                               const int64_t ldw, const int64_t ldx, const int64_t ldd) {
++    using G = tile<BN>;
++    using O = korder<BK>;
++    constexpr int BM = G::BM, WV = G::WV, RPT = G::RPT, XE = G::XE;
++    constexpr int PW = 4, PX = 4;  // padding of the shared tiles (floats)
++    static_assert(WV % 8 == 0 && (WV/2 == 4 || WV/2 == 8 || WV/2 % 16 == 0), "W tile load");
++    static_assert(XE % 4 == 0 && O::H % XE == 0, "X tile load");
++
++    __shared__ __align__(16) float Ws[2][BK][BM + PW];
++    __shared__ __align__(16) float Xs[2][BK][BN + PX];
++
++    const int tid = threadIdx.x;
++    const int tx = tid % G::TX, ty = tid / G::TX;
++    const int m0 = blockIdx.x*BM, n0 = blockIdx.y*BN;
++    const int tb = blockIdx.z*ksteps, te = min(K/BK, tb + ksteps);
++
++    // W rows of this thread: consecutive threads take consecutive rows (conflict-free stores); weights kk = wv0/2 ..
++    // wv0/2 + WV/2 - 1 and the same + BK/2 of the step
++    int wrow[RPT];
++    const uint8_t * Wrow[RPT];
++#pragma unroll
++    for (int i = 0; i < RPT; i++) {
++        wrow[i] = WV == BK ? tid + i*G::NTB : tid % BM;
++        Wrow[i] = W + (int64_t) min(m0 + wrow[i], M - 1)*ldw;  // rows beyond M load a valid row, are not stored
++    }
++    const int wb = WV == BK ? 0 : (tid / BM)*(WV/2);
++
++    // X: consecutive threads take consecutive columns (conflict-free stores)
++    const int xn = tid % BN, xk = (tid / BN)*XE;
++    const bool xvalid = n0 + xn < N;
++    const float * Xcol = X + (int64_t) min(n0 + xn, N - 1)*ldx;
++
++    rawq<WV> rw[RPT];
++    float4 rx[XE/4];
++    auto load = [&](int t, bool first) {
++        const O o(t);
++        const bool hdr = first || (t % O::SPB) == 0;
++#pragma unroll
++        for (int i = 0; i < RPT; i++) {
++            T::template load<WV>(Wrow[i] + (int64_t) o.sb*T::bytes, o.j, o.v + wb, hdr, rw[i]);
++        }
++        const int k = o.k(xk);
++#pragma unroll
++        for (int i = 0; i < XE/4; i++) {
++            rx[i] = xvalid ? __ldg((const float4 *) (Xcol + k + 4*i)) : make_float4(0.f, 0.f, 0.f, 0.f);
++        }
++    };
++    auto store = [&](int t, int st) {
++        const O o(t);
++#pragma unroll
++        for (int r = 0; r < RPT; r++) {
++            float w[WV];
++            T::template dequant<WV>(rw[r], o.j, w);
++#pragma unroll
++            for (int i = 0; i < WV/2; i++) {
++                Ws[st][wb + i][wrow[r]]          = w[i];
++                Ws[st][O::H + wb + i][wrow[r]]   = w[WV/2 + i];
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < XE/4; i++) {
++            Xs[st][xk + 4*i + 0][xn] = rx[i].x; Xs[st][xk + 4*i + 1][xn] = rx[i].y;
++            Xs[st][xk + 4*i + 2][xn] = rx[i].z; Xs[st][xk + 4*i + 3][xn] = rx[i].w;
++        }
++    };
++
++    float acc[TM][TN];
++#pragma unroll
++    for (int i = 0; i < TM; i++) {
++#pragma unroll
++        for (int j = 0; j < TN; j++) {
++            acc[i][j] = 0.0f;
++        }
++    }
++
++    if (tb < te) {
++        load(tb, true);
++    }
++    int st = 0;
++    for (int t = tb; t < te; t++, st ^= 1) {
++        store(t, st);
++        __syncthreads();  // stage st complete; stage st^1 was last read before this barrier
++        if (t + 1 < te) {
++            load(t + 1, false);
++        }
++#pragma unroll 8
++        for (int k = 0; k < BK; k++) {
++            float a[TM], b[TN];
++#pragma unroll
++            for (int i = 0; i < TM; i += 4) {
++                const float4 v = *(const float4 *) &Ws[st][k][ty*TM + i];
++                a[i] = v.x; a[i + 1] = v.y; a[i + 2] = v.z; a[i + 3] = v.w;
++            }
++            {
++                const float4 v = *(const float4 *) &Xs[st][k][tx*TN];
++                b[0] = v.x; b[1] = v.y; b[2] = v.z; b[3] = v.w;
++            }
++#pragma unroll
++            for (int i = 0; i < TM; i++) {
++#pragma unroll
++                for (int j = 0; j < TN; j++) {
++                    acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
++                }
++            }
++        }
++    }
++
++    float * out = gridDim.z == 1 ? D : P + (int64_t) blockIdx.z*N*M;
++    const int64_t ld = gridDim.z == 1 ? ldd : M;
++#pragma unroll
++    for (int j = 0; j < TN; j++) {
++        const int n = n0 + tx*TN + j;
++        if (n >= N) {
++            continue;
++        }
++#pragma unroll
++        for (int i = 0; i < TM; i++) {
++            const int m = m0 + ty*TM + i;
++            if (m < M) {
++                out[(int64_t) n*ld + m] = acc[i][j];
++            }
++        }
++    }
++}
++
++// D[n][m] = sum over z = 0..S-1 (in this order) of P[z][n][m]
++static __global__ void reduce(const float * __restrict__ P, float * __restrict__ D, const int M, const int N, const int S,
++                              const int64_t ldd) {
++    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= (int64_t) M*N) {
++        return;
++    }
++    const int64_t n = i / M, m = i - n*M;
++    float s = 0.0f;
++    for (int z = 0; z < S; z++) {
++        s += P[(int64_t) z*M*N + i];
++    }
++    D[n*ldd + m] = s;
++}
++
++static int pick_bn(int N) { return N <= 16 ? 16 : N <= 32 ? 32 : 64; }
++
++// number of K splits so that at least ~4 blocks per SM are available; 1 if the tiles alone suffice
++static int splits(int M, int N, int K, int nsm) {
++    const int bn = pick_bn(N), bm = bn == 64 ? 64 : 128;
++    const int64_t tiles = (int64_t) ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
++    const int64_t want = 4*(int64_t) nsm;
++    const int ksteps = K / BK;
++    int s = (int) ((want + tiles - 1) / tiles);
++    s = s < 1 ? 1 : s;
++    s = s > ksteps/4 ? (ksteps/4 > 0 ? ksteps/4 : 1) : s;  // at least 4 K steps per split
++    return s;
++}
++
++template <typename T, int BN>
++static void launch_bn(const uint8_t * W, const float * X, float * D, float * P, int M, int N, int K, int S,
++                      int64_t ldw, int64_t ldx, int64_t ldd, cudaStream_t stream) {
++    constexpr int BM = tile<BN>::BM;
++    const int ksteps_total = K / BK;
++    const int ksteps = (ksteps_total + S - 1) / S;
++    const int S_eff = (ksteps_total + ksteps - 1) / ksteps;
++    const dim3 grid((M + BM - 1) / BM, (N + BN - 1) / BN, S_eff);
++    mm<T, BN><<<grid, tile<BN>::NTB, 0, stream>>>(W, X, D, P, M, N, K, ksteps, ldw, ldx, ldd);
++    if (S_eff > 1) {
++        const int64_t n = (int64_t) M*N;
++        reduce<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(P, D, M, N, S_eff, ldd);
++    }
++}
++
++// type_id: 0 = Q4_K, 1 = Q5_K. P: scratch of splits(M, N, K, nsm)*M*N floats (unused if that is 1).
++static void launch(int type_id, const void * W, const float * X, float * D, float * P, int M, int N, int K,
++                   int64_t ldw, int64_t ldx, int64_t ldd, int nsm, cudaStream_t stream) {
++    const uint8_t * w = (const uint8_t *) W;
++    const int S = splits(M, N, K, nsm);
++    const int bn = pick_bn(N);
++    if (type_id == 0) {
++        if (bn == 16)      { launch_bn<q4_K, 16>(w, X, D, P, M, N, K, S, ldw, ldx, ldd, stream); }
++        else if (bn == 32) { launch_bn<q4_K, 32>(w, X, D, P, M, N, K, S, ldw, ldx, ldd, stream); }
++        else               { launch_bn<q4_K, 64>(w, X, D, P, M, N, K, S, ldw, ldx, ldd, stream); }
++    } else {
++        if (bn == 16)      { launch_bn<q5_K, 16>(w, X, D, P, M, N, K, S, ldw, ldx, ldd, stream); }
++        else if (bn == 32) { launch_bn<q5_K, 32>(w, X, D, P, M, N, K, S, ldw, ldx, ldd, stream); }
++        else               { launch_bn<q5_K, 64>(w, X, D, P, M, N, K, S, ldw, ldx, ldd, stream); }
++    }
++}
++
++} // namespace mm_nodp4a
+diff --git a/ggml/src/ggml-cuda/mmv-nodp4a.cuh b/ggml/src/ggml-cuda/mmv-nodp4a.cuh
+new file mode 100644
+index 0000000..2f9fd7a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmv-nodp4a.cuh
+@@ -0,0 +1,407 @@
++#pragma once
++// Matrix-vector product for k-quants on NVIDIA GPUs without __dp4a (compute capability < 6.1, e.g. Maxwell).
++//
++// Principle: on these GPUs the int8 dot product of the generic MMVQ path is emulated byte by byte and the kernels
++// become instruction-bound well below the memory bandwidth. Here the weights are dequantized in registers and
++// multiplied with the fp32 activations by FMA, so the kernel is bound by reading the weights:
++//   - a lane reads 16 bytes of quants (32 weights) per step; 8 lanes cover one 256-weight super-block,
++//   - a warp processes R rows at once, the activations a lane needs are loaded once and reused for the R rows,
++//   - per-block scales are decoded without branches from whole 32-bit words.
++// Self-contained (byte offsets of the ggml block layouts), so the same code can be tested outside ggml.
++
++#include <climits>
++#include <cstdint>
++#include <cuda_fp16.h>
++
++namespace mmv_nodp4a {
++
++constexpr int QK = 256;
++
++// 16 bytes from an address that is only 2-byte aligned (Q6_K blocks are 210 bytes)
++static __device__ __forceinline__ uint4 load16_unaligned(const uint8_t * p) {
++    const uintptr_t a = (uintptr_t) p;
++    const uint32_t * w = (const uint32_t *) (a & ~(uintptr_t) 3);
++    const uint32_t sh = 8u * (uint32_t) (a & 3);
++    const uint32_t w0 = __ldg(w), w1 = __ldg(w + 1), w2 = __ldg(w + 2), w3 = __ldg(w + 3), w4 = __ldg(w + 4);
++    return make_uint4(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh),
++                      __funnelshift_r(w2, w3, sh), __funnelshift_r(w3, w4, sh));
++}
++
++// Q4_K / Q5_K scales and mins of sub-blocks 2c and 2c+1 from the three 32-bit words of scales[12]
++static __device__ __forceinline__ void k4_scales(int c, uint32_t u0, uint32_t u1, uint32_t u2,
++                                                 float & sc1, float & sc2, float & m1, float & m2) {
++    const uint32_t d = c < 2 ? (u0 & 0x3F3F3F3Fu) : ((u2 & 0x0F0F0F0Fu) | ((u0 >> 2) & 0x30303030u));
++    const uint32_t m = c < 2 ? (u1 & 0x3F3F3F3Fu) : (((u2 >> 4) & 0x0F0F0F0Fu) | ((u1 >> 2) & 0x30303030u));
++    const int b = 16 * (c & 1);
++    sc1 = (float) ((d >> b) & 0xFF); sc2 = (float) ((d >> (b + 8)) & 0xFF);
++    m1  = (float) ((m >> b) & 0xFF); m2  = (float) ((m >> (b + 8)) & 0xFF);
++}
++
++// Each type: block size, where a lane's 16 low-nibble and 16 high-nibble weights sit inside the super-block
++// (x offsets), and the lane's partial dot product for one block given those 32 activations.
++// Lane coordinates inside its 8-lane group: p = 0..7.
++
++struct q4_K {
++    static constexpr int bytes = 144;  // d, dmin, scales[12], qs[128]
++    static __device__ __forceinline__ void xoff(int p, int & lo, int & hi) { const int c = p >> 1, h = p & 1; lo = c*64 + 16*h; hi = lo + 32; }
++    static __device__ __forceinline__ float dot(const uint8_t * blk, int p, const float * xl, const float * xh, float sl, float sh) {
++        const int c = p >> 1, h = p & 1;
++        const uint4 hd = __ldg((const uint4 *) blk);
++        const uint4 q  = __ldg((const uint4 *) (blk + 16 + c*32 + 16*h));
++        const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
++        float dl = 0.f, dh = 0.f;
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                dl += (float) ((qw[t] >> (8*k))     & 0xF) * xl[4*t + k];
++                dh += (float) ((qw[t] >> (8*k + 4)) & 0xF) * xh[4*t + k];
++            }
++        }
++        float sc1, sc2, m1, m2; k4_scales(c, hd.y, hd.z, hd.w, sc1, sc2, m1, m2);
++        const float2 dm = __half22float2(*(const __half2 *) &hd.x);
++        return dm.x*(sc1*dl + sc2*dh) - dm.y*(m1*sl + m2*sh);
++    }
++    // the same per vector for N vectors: the weights are decoded once
++    template <int N, typename XA>
++    static __device__ __forceinline__ void dotn(const uint8_t * blk, int p, const XA & x, const float * sl, const float * sh, float * out) {
++        const int c = p >> 1, h = p & 1;
++        const uint4 hd = __ldg((const uint4 *) blk);
++        const uint4 q  = __ldg((const uint4 *) (blk + 16 + c*32 + 16*h));
++        const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
++        float dl[N], dh[N];
++#pragma unroll
++        for (int j = 0; j < N; j++) { dl[j] = 0.f; dh[j] = 0.f; }
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                const float wl = (float) ((qw[t] >> (8*k))     & 0xF);
++                const float wh = (float) ((qw[t] >> (8*k + 4)) & 0xF);
++#pragma unroll
++                for (int j = 0; j < N; j++) { dl[j] += wl * x.l(j, 4*t + k); dh[j] += wh * x.h(j, 4*t + k); }
++            }
++        }
++        float sc1, sc2, m1, m2; k4_scales(c, hd.y, hd.z, hd.w, sc1, sc2, m1, m2);
++        const float2 dm = __half22float2(*(const __half2 *) &hd.x);
++#pragma unroll
++        for (int j = 0; j < N; j++) out[j] = dm.x*(sc1*dl[j] + sc2*dh[j]) - dm.y*(m1*sl[j] + m2*sh[j]);
++    }
++};
++
++struct q5_K {
++    static constexpr int bytes = 176;  // d, dmin, scales[12], qh[32], qs[128]
++    static __device__ __forceinline__ void xoff(int p, int & lo, int & hi) { const int c = p >> 1, h = p & 1; lo = c*64 + 16*h; hi = lo + 32; }
++    static __device__ __forceinline__ float dot(const uint8_t * blk, int p, const float * xl, const float * xh, float sl, float sh) {
++        const int c = p >> 1, h = p & 1;
++        const uint4 hd = __ldg((const uint4 *) blk);
++        const uint4 qh = __ldg((const uint4 *) (blk + 16 + 16*h));
++        const uint4 q  = __ldg((const uint4 *) (blk + 48 + c*32 + 16*h));
++        const uint32_t qw[4] = {q.x, q.y, q.z, q.w}, hw[4] = {qh.x, qh.y, qh.z, qh.w};
++        float dl = 0.f, dh = 0.f;
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++            const uint32_t hl = hw[t] >> (2*c), hh = hw[t] >> (2*c + 1);  // bit 2c / 2c+1 of each qh byte
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                dl += (float) (((qw[t] >> (8*k))     & 0xF) | (((hl >> (8*k)) & 1) << 4)) * xl[4*t + k];
++                dh += (float) (((qw[t] >> (8*k + 4)) & 0xF) | (((hh >> (8*k)) & 1) << 4)) * xh[4*t + k];
++            }
++        }
++        float sc1, sc2, m1, m2; k4_scales(c, hd.y, hd.z, hd.w, sc1, sc2, m1, m2);
++        const float2 dm = __half22float2(*(const __half2 *) &hd.x);
++        return dm.x*(sc1*dl + sc2*dh) - dm.y*(m1*sl + m2*sh);
++    }
++    template <int N, typename XA>
++    static __device__ __forceinline__ void dotn(const uint8_t * blk, int p, const XA & x, const float * sl, const float * sh, float * out) {
++        const int c = p >> 1, h = p & 1;
++        const uint4 hd = __ldg((const uint4 *) blk);
++        const uint4 qh = __ldg((const uint4 *) (blk + 16 + 16*h));
++        const uint4 q  = __ldg((const uint4 *) (blk + 48 + c*32 + 16*h));
++        const uint32_t qw[4] = {q.x, q.y, q.z, q.w}, hw[4] = {qh.x, qh.y, qh.z, qh.w};
++        float dl[N], dh[N];
++#pragma unroll
++        for (int j = 0; j < N; j++) { dl[j] = 0.f; dh[j] = 0.f; }
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++            const uint32_t hl = hw[t] >> (2*c), hh = hw[t] >> (2*c + 1);
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                const float wl = (float) (((qw[t] >> (8*k))     & 0xF) | (((hl >> (8*k)) & 1) << 4));
++                const float wh = (float) (((qw[t] >> (8*k + 4)) & 0xF) | (((hh >> (8*k)) & 1) << 4));
++#pragma unroll
++                for (int j = 0; j < N; j++) { dl[j] += wl * x.l(j, 4*t + k); dh[j] += wh * x.h(j, 4*t + k); }
++            }
++        }
++        float sc1, sc2, m1, m2; k4_scales(c, hd.y, hd.z, hd.w, sc1, sc2, m1, m2);
++        const float2 dm = __half22float2(*(const __half2 *) &hd.x);
++#pragma unroll
++        for (int j = 0; j < N; j++) out[j] = dm.x*(sc1*dl[j] + sc2*dh[j]) - dm.y*(m1*sl[j] + m2*sh[j]);
++    }
++};
++
++struct q6_K {
++    static constexpr int bytes = 210;  // ql[128], qh[64], scales[16] (int8), d
++    // p: half n = p/4 (128 weights each), q = p%4; low nibbles -> 128n + 16q + k, high nibbles -> +64
++    static __device__ __forceinline__ void xoff(int p, int & lo, int & hi) { const int n = p >> 2, q = p & 3; lo = 128*n + 16*q; hi = lo + 64; }
++    static __device__ __forceinline__ float dot(const uint8_t * blk, int p, const float * xl, const float * xh, float sl, float sh) {
++        const int n = p >> 2, q = p & 3, odd = q & 1, upper = q >> 1;
++        const uint4 ql = load16_unaligned(blk + 64*n + 16*q);
++        const uint4 qh = load16_unaligned(blk + 128 + 32*n + 16*odd);
++        const uint32_t lw[4] = {ql.x, ql.y, ql.z, ql.w}, hw[4] = {qh.x, qh.y, qh.z, qh.w};
++        const int shl = 2*upper, shh = 4 + 2*upper;  // qh bit pairs: (0,4) for ql[l], (2,6) for ql[l+32]
++        float dl = 0.f, dh = 0.f;
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                dl += (float) (((lw[t] >> (8*k))     & 0xF) | (((hw[t] >> (8*k + shl)) & 3) << 4)) * xl[4*t + k];
++                dh += (float) (((lw[t] >> (8*k + 4)) & 0xF) | (((hw[t] >> (8*k + shh)) & 3) << 4)) * xh[4*t + k];
++            }
++        }
++        const int8_t * sc = (const int8_t *) (blk + 192 + 8*n);
++        const float d = __half2float(__ushort_as_half(__ldg((const unsigned short *) (blk + 208))));
++        const float s1 = (float) __ldg(sc + odd + 2*upper), s2 = (float) __ldg(sc + odd + 2*upper + 4);
++        return d*(s1*(dl - 32.f*sl) + s2*(dh - 32.f*sh));
++    }
++    template <int N, typename XA>
++    static __device__ __forceinline__ void dotn(const uint8_t * blk, int p, const XA & x, const float * sl, const float * sh, float * out) {
++        const int n = p >> 2, q = p & 3, odd = q & 1, upper = q >> 1;
++        const uint4 ql = load16_unaligned(blk + 64*n + 16*q);
++        const uint4 qh = load16_unaligned(blk + 128 + 32*n + 16*odd);
++        const uint32_t lw[4] = {ql.x, ql.y, ql.z, ql.w}, hw[4] = {qh.x, qh.y, qh.z, qh.w};
++        const int shl = 2*upper, shh = 4 + 2*upper;
++        float dl[N], dh[N];
++#pragma unroll
++        for (int j = 0; j < N; j++) { dl[j] = 0.f; dh[j] = 0.f; }
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++#pragma unroll
++            for (int k = 0; k < 4; k++) {
++                const float wl = (float) (((lw[t] >> (8*k))     & 0xF) | (((hw[t] >> (8*k + shl)) & 3) << 4));
++                const float wh = (float) (((lw[t] >> (8*k + 4)) & 0xF) | (((hw[t] >> (8*k + shh)) & 3) << 4));
++#pragma unroll
++                for (int j = 0; j < N; j++) { dl[j] += wl * x.l(j, 4*t + k); dh[j] += wh * x.h(j, 4*t + k); }
++            }
++        }
++        const int8_t * sc = (const int8_t *) (blk + 192 + 8*n);
++        const float d = __half2float(__ushort_as_half(__ldg((const unsigned short *) (blk + 208))));
++        const float s1 = (float) __ldg(sc + odd + 2*upper), s2 = (float) __ldg(sc + odd + 2*upper + 4);
++#pragma unroll
++        for (int j = 0; j < N; j++) out[j] = d*(s1*(dl[j] - 32.f*sl[j]) + s2*(dh[j] - 32.f*sh[j]));
++    }
++};
++
++// y[row] = sum_k W[row][k] x[k]; W rows are nb super-blocks, row stride in bytes
++template <typename T, int R>
++static __global__ void __launch_bounds__(128) mv(const uint8_t * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
++                                                int nrows, int nb, int64_t row_stride) {
++    const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * R;
++    if (row0 >= nrows) return;
++    const int lane = threadIdx.x, s = lane >> 3, p = lane & 7;
++    int lo, hi; T::xoff(p, lo, hi);
++    float acc[R];
++#pragma unroll
++    for (int r = 0; r < R; r++) acc[r] = 0.f;
++    for (int i = s; i < nb; i += 4) {
++        float xl[16], xh[16];
++        const float4 * pl = (const float4 *) (x + (int64_t) i*QK + lo);
++        const float4 * ph = (const float4 *) (x + (int64_t) i*QK + hi);
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++            const float4 a = __ldg(pl + t), b = __ldg(ph + t);
++            xl[4*t] = a.x; xl[4*t+1] = a.y; xl[4*t+2] = a.z; xl[4*t+3] = a.w;
++            xh[4*t] = b.x; xh[4*t+1] = b.y; xh[4*t+2] = b.z; xh[4*t+3] = b.w;
++        }
++        float sl = 0.f, sh = 0.f;
++#pragma unroll
++        for (int k = 0; k < 16; k++) { sl += xl[k]; sh += xh[k]; }
++#pragma unroll
++        for (int r = 0; r < R; r++) {
++            if (row0 + r < nrows) {
++                acc[r] += T::dot(W + (int64_t) (row0 + r)*row_stride + (int64_t) i*T::bytes, p, xl, xh, sl, sh);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; r++) {
++        float a = acc[r];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
++        if (lane == 0 && row0 + r < nrows) y[row0 + r] = a;
++    }
++}
++
++// Y[j][row] = sum_k W[row][k] X[j][k] for N vectors (X: N rows of stride x_stride floats, Y: stride y_stride).
++// Per vector, every lane performs exactly the operations of mv() in the same order, so each column is bit-identical
++// to a single-vector product: a batch of N tokens gets the logits of N single-token steps (exact verification of
++// draft tokens). The weights are decoded once for the N vectors; the activations of the N vectors are staged in shared
++// memory (chunks of 4 super-blocks, the 4 lane groups of a warp) instead of registers, which would hold N x 32 of them.
++constexpr int XSB = QK + 16;  // floats per staged super-block: +4 per 64 so that the 8 lanes of a group read distinct banks
++static __device__ __forceinline__ int xpad(int k) { return k + 4*(k >> 6); }
++
++// mv with the activation vector, which every row reads, staged once per block in shared memory: the lanes of mv read
++// their 32 activations of a super-block scattered over ~16 cache lines per warp instruction, which costs ~1 ms of the
++// ~7 ms of a token. The arithmetic and its order are those of mv: bit-identical.
++template <typename T, int R>
++static __global__ void __launch_bounds__(256) mv_xs(const uint8_t * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
++                                                   int nrows, int nb, int64_t row_stride) {
++    extern __shared__ float xs[];
++    for (int k = (threadIdx.y*32 + threadIdx.x)*4; k < nb*QK; k += blockDim.x*blockDim.y*4) {
++        *(float4 *) &xs[(k / QK)*XSB + xpad(k % QK)] = __ldg((const float4 *) (x + k));
++    }
++    __syncthreads();
++    const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * R;
++    if (row0 >= nrows) return;
++    const int lane = threadIdx.x, s = lane >> 3, p = lane & 7;
++    int lo, hi; T::xoff(p, lo, hi);
++    float acc[R];
++#pragma unroll
++    for (int r = 0; r < R; r++) acc[r] = 0.f;
++    for (int i = s; i < nb; i += 4) {
++        float xl[16], xh[16];
++        const float4 * pl = (const float4 *) &xs[i*XSB + xpad(lo)];
++        const float4 * ph = (const float4 *) &xs[i*XSB + xpad(hi)];
++#pragma unroll
++        for (int t = 0; t < 4; t++) {
++            const float4 a = pl[t], b = ph[t];
++            xl[4*t] = a.x; xl[4*t+1] = a.y; xl[4*t+2] = a.z; xl[4*t+3] = a.w;
++            xh[4*t] = b.x; xh[4*t+1] = b.y; xh[4*t+2] = b.z; xh[4*t+3] = b.w;
++        }
++        float sl = 0.f, sh = 0.f;
++#pragma unroll
++        for (int k = 0; k < 16; k++) { sl += xl[k]; sh += xh[k]; }
++#pragma unroll
++        for (int r = 0; r < R; r++) {
++            if (row0 + r < nrows) {
++                acc[r] += T::dot(W + (int64_t) (row0 + r)*row_stride + (int64_t) i*T::bytes, p, xl, xh, sl, sh);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; r++) {
++        float a = acc[r];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
++        if (lane == 0 && row0 + r < nrows) y[row0 + r] = a;
++    }
++}
++
++template <int N> struct xs_access {
++    const float * b; int lo, hi;  // b: super-block of this lane group in the chunk of vector 0
++    __device__ __forceinline__ float l(int j, int i) const { return b[j*4*XSB + xpad(lo + (i & ~3)) + (i & 3)]; }
++    __device__ __forceinline__ float h(int j, int i) const { return b[j*4*XSB + xpad(hi + (i & ~3)) + (i & 3)]; }
++};
++
++template <typename T, int R, int N, int WP>
++static __global__ void __launch_bounds__(32*WP) mvn(const uint8_t * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
++                                                    int nrows, int nb, int64_t row_stride, int64_t x_stride, int64_t y_stride) {
++    __shared__ __align__(16) float xs[N][4*XSB];
++    const int row0 = (blockIdx.x * WP + threadIdx.y) * R;
++    const int lane = threadIdx.x, s = lane >> 3, p = lane & 7, tid = threadIdx.y*32 + lane;
++    int lo, hi; T::xoff(p, lo, hi);
++    float acc[R][N];
++#pragma unroll
++    for (int r = 0; r < R; r++) {
++#pragma unroll
++        for (int j = 0; j < N; j++) acc[r][j] = 0.f;
++    }
++    for (int i0 = 0; i0 < nb; i0 += 4) {  // every thread takes part in the staging, also with rows beyond nrows
++        __syncthreads();
++        const int nsb = min(4, nb - i0);
++        for (int e = tid; e < N*nsb*64; e += 32*WP) {
++            const int j = e / (nsb*64), f = e - j*nsb*64, sb = f >> 6, k = 4*(f & 63);
++            *(float4 *) &xs[j][sb*XSB + xpad(k)] = __ldg((const float4 *) (x + j*x_stride + (int64_t) (i0 + sb)*QK + k));
++        }
++        __syncthreads();
++        const int i = i0 + s;
++        if (i >= nb || row0 >= nrows) continue;
++        const xs_access<N> xa = { &xs[0][s*XSB], lo, hi };
++        float sl[N], sh[N];
++#pragma unroll
++        for (int j = 0; j < N; j++) {  // the order of mv(): k = 0..15
++            float a = 0.f, b = 0.f;
++#pragma unroll
++            for (int k = 0; k < 16; k++) { a += xa.l(j, k); b += xa.h(j, k); }
++            sl[j] = a; sh[j] = b;
++        }
++#pragma unroll
++        for (int r = 0; r < R; r++) {
++            if (row0 + r < nrows) {
++                float d[N];
++                T::template dotn<N>(W + (int64_t) (row0 + r)*row_stride + (int64_t) i*T::bytes, p, xa, sl, sh, d);
++#pragma unroll
++                for (int j = 0; j < N; j++) acc[r][j] += d[j];
++            }
++        }
++    }
++    if (row0 >= nrows) return;
++#pragma unroll
++    for (int r = 0; r < R; r++) {
++#pragma unroll
++        for (int j = 0; j < N; j++) {
++            float a = acc[r][j];
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
++            if (lane == 0 && row0 + r < nrows) y[j*y_stride + row0 + r] = a;
++        }
++    }
++}
++
++constexpr int ROWS_PER_WARP = 4, WARPS_PER_BLOCK = 2;
++
++// mv_xs: rows per warp and warps per block tuned on Qwen3.5-2B matrix shapes
++constexpr int XS_ROWS_PER_WARP = 4, XS_WARPS_PER_BLOCK = 8;
++constexpr size_t XS_MAX_BYTES = 48*1024;  // shared memory of a block without opt-in
++
++// type_id: 0 = Q4_K, 1 = Q5_K, 2 = Q6_K. ncols must be a multiple of 256, x 16-byte aligned.
++static inline void launch(int type_id, const void * W, const float * x, float * y, int nrows, int ncols,
++                          int64_t row_stride, cudaStream_t stream) {
++    const int nb = ncols / QK;
++    const uint8_t * w = (const uint8_t *) W;
++    const size_t xs_bytes = (size_t) nb*XSB*sizeof(float);
++    if (xs_bytes <= XS_MAX_BYTES) {
++        const dim3 block(32, XS_WARPS_PER_BLOCK), grid((nrows + XS_WARPS_PER_BLOCK*XS_ROWS_PER_WARP - 1) / (XS_WARPS_PER_BLOCK*XS_ROWS_PER_WARP));
++        switch (type_id) {
++            case 0: mv_xs<q4_K, XS_ROWS_PER_WARP><<<grid, block, xs_bytes, stream>>>(w, x, y, nrows, nb, row_stride); break;
++            case 1: mv_xs<q5_K, XS_ROWS_PER_WARP><<<grid, block, xs_bytes, stream>>>(w, x, y, nrows, nb, row_stride); break;
++            case 2: mv_xs<q6_K, XS_ROWS_PER_WARP><<<grid, block, xs_bytes, stream>>>(w, x, y, nrows, nb, row_stride); break;
++        }
++        return;
++    }
++    const dim3 block(32, WARPS_PER_BLOCK), grid((nrows + WARPS_PER_BLOCK*ROWS_PER_WARP - 1) / (WARPS_PER_BLOCK*ROWS_PER_WARP));
++    switch (type_id) {
++        case 0: mv<q4_K, ROWS_PER_WARP><<<grid, block, 0, stream>>>(w, x, y, nrows, nb, row_stride); break;
++        case 1: mv<q5_K, ROWS_PER_WARP><<<grid, block, 0, stream>>>(w, x, y, nrows, nb, row_stride); break;
++        case 2: mv<q6_K, ROWS_PER_WARP><<<grid, block, 0, stream>>>(w, x, y, nrows, nb, row_stride); break;
++    }
++}
++
++// N vectors (2..MAX_N); same requirements as launch(), x_stride/y_stride in floats, x_stride a multiple of 4
++constexpr int MAX_N = 4;
++
++template <int R, int N, int WP>
++static inline void launch_n_impl(int type_id, const uint8_t * w, const float * x, float * y, int nrows, int nb,
++                                 int64_t row_stride, int64_t x_stride, int64_t y_stride, cudaStream_t stream) {
++    const dim3 block(32, WP), grid((nrows + WP*R - 1) / (WP*R));
++    switch (type_id) {
++        case 0: mvn<q4_K, R, N, WP><<<grid, block, 0, stream>>>(w, x, y, nrows, nb, row_stride, x_stride, y_stride); break;
++        case 1: mvn<q5_K, R, N, WP><<<grid, block, 0, stream>>>(w, x, y, nrows, nb, row_stride, x_stride, y_stride); break;
++        case 2: mvn<q6_K, R, N, WP><<<grid, block, 0, stream>>>(w, x, y, nrows, nb, row_stride, x_stride, y_stride); break;
++    }
++}
++
++static inline void launch_n(int type_id, int n, const void * W, const float * x, float * y, int nrows, int ncols,
++                            int64_t row_stride, int64_t x_stride, int64_t y_stride, cudaStream_t stream) {
++    const int nb = ncols / QK;
++    const uint8_t * w = (const uint8_t *) W;
++    // rows per warp and warps per block only change which rows a warp computes, not the arithmetic of a row; measured on
++    // Qwen3.5-2B matrix shapes: 32 rows per block keep the staged activations shared
++    switch (n) {
++        case 2: launch_n_impl<8, 2, 4>(type_id, w, x, y, nrows, nb, row_stride, x_stride, y_stride, stream); break;
++        case 3: launch_n_impl<8, 3, 4>(type_id, w, x, y, nrows, nb, row_stride, x_stride, y_stride, stream); break;
++        case 4: launch_n_impl<1, 4, 32>(type_id, w, x, y, nrows, nb, row_stride, x_stride, y_stride, stream); break;
++    }
++}
++
++}  // namespace mmv_nodp4a
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 1a9cf55..8637a15 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2,6 +2,7 @@
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "mmv-nodp4a.cuh"
+ 
+ #include <cstdint>
+ #include <type_traits>
+@@ -1478,6 +1479,26 @@ void ggml_cuda_mul_mat_vec_q(
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
+     float         *  dst_d =       (float         *)  dst->data;
+ 
++    // GPUs without __dp4a: single-vector k-quant products dequantize to fp32 in registers (mmv-nodp4a.cuh)
++    {
++        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++        const int type_id = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 : src0->type == GGML_TYPE_Q6_K ? 2 : -1;
++        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && type_id >= 0 && !ids && !fusion &&
++                ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && ne00 % mmv_nodp4a::QK == 0 &&
++                ((uintptr_t) src1_d % 16) == 0 && ne01 <= INT_MAX) {
++            mmv_nodp4a::launch(type_id, src0->data, src1_d, dst_d, (int) ne01, (int) ne00, nb01, stream);
++            return;
++        }
++        // a few vectors (e.g. a token and its draft tokens): every column bit-identical to the single-vector product
++        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && type_id >= 0 && !ids && !fusion &&
++                ne11 >= 2 && ne11 <= mmv_nodp4a::MAX_N && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
++                ne00 % mmv_nodp4a::QK == 0 && ((uintptr_t) src1_d % 16) == 0 && (nb11 / ts_src1) % 4 == 0 && ne01 <= INT_MAX) {
++            mmv_nodp4a::launch_n(type_id, (int) ne11, src0->data, src1_d, dst_d, (int) ne01, (int) ne00, nb01,
++                                 nb11 / ts_src1, nb1 / ts_dst, stream);
++            return;
++        }
++    }
++
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+ 
+     if (fusion) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 9cb9dbd..cd9f951 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11441,6 +11441,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+ #endif
+ 
++    // k-quant weights times batches of 9..256 columns (parallel sequences, short prompts): covers the CUDA path
++    // for GPUs without dp4a; rows not a multiple of the tile, columns spanning dim 2 (src0 broadcast over it)
++    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
++        for (int64_t m : { 200, 2048 }) {
++            for (int64_t k : { 256, 2048 }) {
++                for (int64_t n : { 9, 17, 32, 33, 64, 100, 256 }) {
++                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
++                }
++                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 20, k, {1, 1}, {2, 1}));
++            }
++        }
++    }
++
+ #if 1
+     for (ggml_type type_a : base_types) {
+         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+@@ -12378,6 +12391,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // decode-shaped cases with a q8_0 cache, GQA and long KV: single-token attention of hybrid models
++    // (e.g. Qwen3.5: 2 KV heads of 256, 4 query heads per KV head); covers the CUDA path for GPUs without dp4a.
++    for (int hs : { 128, 256, }) {
++        for (int nh : { 1, 2, }) {
++            for (int nr2 : { 4, 8, }) {
++                for (int kv : { 256, 4096, 32768, }) {
++                    for (bool mask : { true, false, }) {
++                        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {nr2, 1}, kv, 1, mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++                    }
++                }
++            }
++        }
++    }
++
+     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
+     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

@@ -1,0 +1,74 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f3ba4fa..23881cf 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2882,12 +2882,56 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+     delete backend;
+ }
+ 
++template <typename T>
++static __global__ void k_copy_words(const T * __restrict__ src, T * __restrict__ dst, const size_t n) {
++    for (size_t i = (size_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x*blockDim.x) {
++        dst[i] = src[i];
++    }
++}
++
++// device pointer of pinned host memory that kernels can access directly, nullptr otherwise
++static const void * ggml_cuda_host_device_pointer(const void * host_ptr) {
++    cudaPointerAttributes attr;
++    if (cudaPointerGetAttributes(&attr, host_ptr) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return nullptr;
++    }
++    return attr.type == cudaMemoryTypeHost ? attr.devicePointer : nullptr;
++}
++
++// copy between device memory and pinned host memory with a kernel on the stream instead of the copy engine: the
++// kernel accesses the host memory directly, so the copy needs no synchronization between engines (GTX 970, WDDM/WSL:
++// a copy engine transfer adds ~25-90 us of latency, a kernel was not slower in either direction from 4 B to 16 MiB)
++static void ggml_cuda_copy_via_kernel(void * dst, const void * src, size_t size, cudaStream_t stream) {
++    if (size == 0) {
++        return;
++    }
++    const int    block = 256;
++    const size_t align = ((uintptr_t) dst | (uintptr_t) src | size) % 16 == 0 ? 16 : ((uintptr_t) dst | (uintptr_t) src | size) % 4 == 0 ? 4 : 1;
++    const size_t n     = size / align;
++    const int    grid  = (int) std::min<size_t>((n + block - 1) / block, 1024);
++    if (align == 16) {
++        k_copy_words<<<grid, block, 0, stream>>>((const uint4 *) src, (uint4 *) dst, n);
++    } else if (align == 4) {
++        k_copy_words<<<grid, block, 0, stream>>>((const uint32_t *) src, (uint32_t *) dst, n);
++    } else {
++        k_copy_words<<<grid, block, 0, stream>>>((const uint8_t *) src, (uint8_t *) dst, n);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    const void * src_dev = ggml_cuda_host_device_pointer(data);
++    if (src_dev != nullptr) {
++        ggml_cuda_set_device(cuda_ctx->device);
++        ggml_cuda_copy_via_kernel((char *) tensor->data + offset, src_dev, size, cuda_ctx->stream());
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+ }
+ 
+@@ -2897,6 +2941,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    void * dst_dev = const_cast<void *>(ggml_cuda_host_device_pointer(data));
++    if (dst_dev != nullptr) {
++        ggml_cuda_set_device(cuda_ctx->device);
++        ggml_cuda_copy_via_kernel(dst_dev, (const char *) tensor->data + offset, size, cuda_ctx->stream());
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 

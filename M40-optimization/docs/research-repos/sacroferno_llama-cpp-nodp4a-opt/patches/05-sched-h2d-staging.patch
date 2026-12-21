@@ -1,0 +1,150 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 3520b43..7bc63f9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1246,8 +1246,61 @@ struct ggml_backend_sched {
+     int prev_graph_size;
+ 
+     int debug_realloc;
++
++    // pinned host staging area per backend for host-to-device input copies, so that asynchronous copies never read
++    // memory the caller may overwrite after the graph is launched; reuse is ordered by staging_event
++    ggml_backend_buffer_t staging_buf[GGML_SCHED_MAX_BACKENDS];
++    ggml_backend_event_t  staging_event[GGML_SCHED_MAX_BACKENDS];
++    size_t                staging_used[GGML_SCHED_MAX_BACKENDS];
++    uint64_t              staging_pending[GGML_SCHED_MAX_BACKENDS]; // graph that recorded staging_event, 0 if waited for
++    uint64_t              staging_graph; // number of the current graph computation
++    bool                  staging_unavailable[GGML_SCHED_MAX_BACKENDS];
+ };
+ 
++// reserve `size` bytes of the staging area of backend `backend_id` for the current graph, NULL if not available
++static uint8_t * ggml_backend_sched_staging_reserve(ggml_backend_sched_t sched, int backend_id, size_t size) {
++    if (sched->staging_unavailable[backend_id]) {
++        return NULL;
++    }
++    ggml_backend_t backend = sched->backends[backend_id];
++    if (sched->staging_event[backend_id] == NULL) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        if (dev == NULL || ggml_backend_dev_host_buffer_type(dev) == NULL || backend->iface.set_tensor_async == NULL) {
++            sched->staging_unavailable[backend_id] = true;
++            return NULL;
++        }
++        sched->staging_event[backend_id] = ggml_backend_event_new(dev);
++        if (sched->staging_event[backend_id] == NULL) {
++            sched->staging_unavailable[backend_id] = true;
++            return NULL;
++        }
++    }
++    if (sched->staging_pending[backend_id] != 0 && sched->staging_pending[backend_id] != sched->staging_graph) {
++        // copies of a previous graph may still read the area (copies of this graph read other parts of it)
++        ggml_backend_event_synchronize(sched->staging_event[backend_id]);
++        sched->staging_pending[backend_id] = 0;
++    }
++    const size_t align = 64;
++    const size_t off   = GGML_PAD(sched->staging_used[backend_id], align);
++    ggml_backend_buffer_t buf = sched->staging_buf[backend_id];
++    if (buf == NULL || off + size > ggml_backend_buffer_get_size(buf)) {
++        // copies of this graph may still read the old area
++        ggml_backend_synchronize(backend);
++        const size_t new_size = std::max(2*(buf ? ggml_backend_buffer_get_size(buf) : 0), GGML_PAD(size, align) + 64*1024);
++        ggml_backend_buffer_free(buf);
++        buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), new_size);
++        sched->staging_buf[backend_id] = buf;
++        if (buf == NULL) {
++            sched->staging_unavailable[backend_id] = true;
++            return NULL;
++        }
++        sched->staging_used[backend_id] = 0;
++        return ggml_backend_sched_staging_reserve(sched, backend_id, size);
++    }
++    sched->staging_used[backend_id] = off + size;
++    return (uint8_t *) ggml_backend_buffer_get_base(buf) + off;
++}
++
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+ #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
+ #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
+@@ -2126,6 +2179,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
++    sched->staging_graph++;
++    for (int b = 0; b < sched->n_backends; b++) {
++        sched->staging_used[b] = 0;
++    }
++
+     int prev_backend_id = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+@@ -2143,11 +2201,50 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
+-        // copy the input tensors to the split backend
+-        // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+-            if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        // inputs in host memory (user inputs and results of host backends): enqueue all host-to-device copies on the
++        // split backend, instead of a full synchronization around every single input (each one a host-device round
++        // trip). The copies read a staging area owned by the scheduler, so nobody has to wait for them; without one,
++        // wait once at the end.
++        // Host weights keep their own path (copy callback).
++        {
++            int  n_batched = 0;
++            bool staged    = true;
++            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++                struct ggml_tensor * input = split->inputs[input_id];
++                if (!ggml_backend_sched_is_host_weight(input) && split_backend->iface.set_tensor_async &&
++                        input->buffer && ggml_backend_buffer_is_host(input->buffer)) {
++                    struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
++                    if (input_cpy->buffer && ggml_backend_buffer_get_type(input_cpy->buffer) == ggml_backend_get_default_buffer_type(split_backend)) {
++                        if (!(input->flags & GGML_TENSOR_FLAG_INPUT)) {
++                            ggml_backend_synchronize(ggml_backend_sched_get_tensor_backend(sched, input));  // producer done
++                        }
++                        // the copies are queued on the split backend after its previous work, so the previous graph is
++                        // done with input_cpy when they run; only the copies of a pipeline-parallel graph wait on the host
++                        if (n_batched++ == 0 && sched->events[split_backend_id][sched->cur_copy] != NULL) {
++                            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
++                        }
++                        const size_t nbytes = ggml_nbytes(input);
++                        uint8_t * stage = ggml_backend_sched_staging_reserve(sched, split_backend_id, nbytes);
++                        if (stage != NULL) {
++                            memcpy(stage, input->data, nbytes);
++                        } else {
++                            staged = false;
++                        }
++                        ggml_backend_tensor_set_async(split_backend, input_cpy, stage ? stage : input->data, 0, nbytes);
++                        continue;
++                    }
++                }
++                if (!ggml_backend_sched_is_host_weight(input)) {
++                    ggml_backend_sched_copy_input(sched, split, input);
++                }
++            }
++            if (n_batched > 0) {
++                if (staged) {
++                    ggml_backend_event_record(sched->staging_event[split_backend_id], split_backend);
++                    sched->staging_pending[split_backend_id] = sched->staging_graph;
++                } else {
++                    ggml_backend_synchronize(split_backend);
++                }
+             }
+         }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+@@ -2286,6 +2383,15 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+         for (int c = 0; c < sched->n_copies; c++) {
+             ggml_backend_event_free(sched->events[b][c]);
+         }
++        if (sched->staging_event[b] != NULL) {
++            // the backends may already be freed (the event refers to the device): wait for the last copies from the
++            // staging area through its event
++            if (sched->staging_pending[b] != 0) {
++                ggml_backend_event_synchronize(sched->staging_event[b]);
++            }
++            ggml_backend_event_free(sched->staging_event[b]);
++        }
++        ggml_backend_buffer_free(sched->staging_buf[b]);
+     }
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);

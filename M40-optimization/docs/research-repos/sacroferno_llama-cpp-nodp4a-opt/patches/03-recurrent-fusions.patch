@@ -1,0 +1,657 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 12228fb..f3ba4fa 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4832,6 +4832,89 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         return fused_node_count - 1;
+     }
+ 
++    // causal-convolution window update of recurrent models: CONCAT(state, x), CPY of the window tail into the
++    // cache (or SET_ROWS of the rollback windows into their slots) and SSM_CONV (+ SiLU) on the window, with only views
++    // in between, become one kernel
++    if (node->op == GGML_OP_CONCAT && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i) == 2) {
++        const ggml_tensor * cpy  = nullptr;
++        const ggml_tensor * conv = nullptr;
++        const ggml_tensor * silu = nullptr;
++        // nodes between the window write and the convolution that do not use the window (e.g. the gather of another
++        // recurrent state): computed before the fused kernel, see the independence check below
++        ggml_tensor * indep[4];
++        int n_indep = 0;
++        auto uses_window = [&](const ggml_tensor * n) {
++            for (int k = 0; k < GGML_MAX_SRC; k++) {
++                const ggml_tensor * t = n->src[k];
++                if (t && (t == node || t->view_src == node || t == cpy || (cpy && t->view_src == cpy->view_src && cpy->view_src))) {
++                    return true;
++                }
++            }
++            return false;
++        };
++        int last = -1;
++        for (int j = i + 1; j < cgraph->n_nodes && j <= i + 12; j++) {
++            ggml_tensor * n = cgraph->nodes[j];
++            if (ggml_cuda_is_view_or_noop(n) || ggml_is_empty(n)) {  // an op on zero elements does nothing
++                continue;
++            }
++            if (!cpy && (n->op == GGML_OP_CPY || n->op == GGML_OP_SET_ROWS) && n->src[0]->view_src == node && !(n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                cpy = n;
++                continue;
++            }
++            if (cpy && !conv && n->op == GGML_OP_SSM_CONV && n->src[0] == node) {
++                conv = n;
++                last = j;
++                if (j + 1 < cgraph->n_nodes && ggml_cuda_can_fuse(cgraph, j, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
++                    silu = cgraph->nodes[j + 1];
++                    last = j + 1;
++                }
++                break;
++            }
++            if (cpy && n_indep < 4 && (n->flags & GGML_TENSOR_FLAG_COMPUTE) && !uses_window(n) &&
++                    cuda_ctx->stream_context().concurrent_events.empty()) {
++                indep[n_indep++] = n;
++                continue;
++            }
++            break;
++        }
++        // an independent node runs before the fused kernel instead of between the window write and the convolution:
++        // its output must not overlap what the fused kernel reads or writes, its inputs not what the kernel writes
++        bool indep_ok = cpy && conv;
++        if (indep_ok && n_indep > 0) {
++            auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
++                const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
++                const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
++                return a0 < b1 && b0 < a1;
++            };
++            const ggml_tensor * written[2] = { cpy->op == GGML_OP_SET_ROWS ? cpy->src[2] : cpy->src[1], silu ? silu : conv };
++            const ggml_tensor * read[3]    = { node->src[0], node->src[1], conv->src[1] };
++            for (int k = 0; k < n_indep && indep_ok; k++) {
++                const ggml_tensor * n = indep[k];
++                for (const ggml_tensor * t : written) { indep_ok &= !overlap(n, t); }
++                for (const ggml_tensor * t : read)    { indep_ok &= !overlap(n, t); }
++                for (int q = 0; q < GGML_MAX_SRC; q++) {
++                    if (n->src[q]) {
++                        for (const ggml_tensor * t : written) { indep_ok &= !overlap(n->src[q], t); }
++                    }
++                }
++            }
++        }
++        if (indep_ok && ggml_cuda_op_ssm_conv_window_fused(*cuda_ctx, node, cpy, conv, silu, /*check_only =*/ true)) {
++            for (int k = 0; k < n_indep; k++) {
++                GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, indep[k]));
++            }
++            GGML_ASSERT(ggml_cuda_op_ssm_conv_window_fused(*cuda_ctx, node, cpy, conv, silu));
++            return last - i;
++        }
++    }
++
++    // residual add in front of a normalization: the add result stays an output (it is used again later)
++    if (node->op == GGML_OP_ADD && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 }) &&
++            ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
++        return 2;
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
+         return 4;
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 3f0ea6f..1235164 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -81,7 +81,8 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
+     }
+ }
+ 
+-template <int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false>
++// do_pre_add: the row is x + pre (a residual addition fused in front); the sum is also written to sum_out
++template <int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, bool do_pre_add = false>
+ static __global__ void rms_norm_f32(const float * x,
+                                     float *       dst,
+                                     const int     ncols,
+@@ -107,7 +108,9 @@ static __global__ void rms_norm_f32(const float * x,
+                                     const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
+                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
+                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
+-                                    const float   scale_out            = 1.0f) {
++                                    const float   scale_out            = 1.0f,
++                                    const float * pre                  = nullptr,
++                                    float *       sum_out              = nullptr) {
+     ggml_cuda_pdl_lc();
+     const int nrows = gridDim.x;
+     const int row   = blockIdx.x;
+@@ -126,6 +129,14 @@ static __global__ void rms_norm_f32(const float * x,
+             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
+             float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+ 
++            // pre and sum_out have the layout of x
++            [[maybe_unused]] const float * prec = nullptr;
++            [[maybe_unused]] float       * sumc = nullptr;
++            if constexpr (do_pre_add) {
++                prec = pre     + sample*stride_sample + channel*stride_channel + row*stride_row;
++                sumc = sum_out + sample*stride_sample + channel*stride_channel + row*stride_row;
++            }
++
+             [[maybe_unused]] const float * mulc = nullptr;
+             if constexpr (do_multiply) {
+                 const uint32_t mul_row     = fastmodulo(row, mul_nrows_packed);
+@@ -157,6 +168,11 @@ static __global__ void rms_norm_f32(const float * x,
+                     const int i = tid + k*block_size;
+                     if (i < ncols4) {
+                         xs[k] = x4[i];
++                        if constexpr (do_pre_add) {
++                            const float4 p = ((const float4 *) prec)[i];
++                            xs[k].x += p.x; xs[k].y += p.y; xs[k].z += p.z; xs[k].w += p.w;
++                            ((float4 *) sumc)[i] = xs[k];
++                        }
+                         tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+                     }
+                 }
+@@ -195,9 +211,16 @@ static __global__ void rms_norm_f32(const float * x,
+                 float tmp = 0.0f; // partial sum for thread in warp
+ 
+                 for (int col = tid; col < ncols; col += block_size) {
+-                    const float xi = xc[col];
++                    float xi = xc[col];
++                    if constexpr (do_pre_add) {
++                        xi += prec[col];
++                        sumc[col] = xi;
++                    }
+                     tmp += xi * xi;
+                 }
++                if constexpr (do_pre_add) {
++                    xc = sumc;  // the second pass reads the sum this thread has written
++                }
+ 
+                 // sum up partial sums
+                 tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+@@ -387,15 +410,15 @@ static void group_norm_f32_cuda(
+     do { \
+         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+-        ggml_cuda_kernel_launch(rms_norm_f32<BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale>, launch_params, \
++        ggml_cuda_kernel_launch(rms_norm_f32<BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, do_pre_add>, launch_params, \
+             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
+             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
+             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
+             add, add_stride_row, add_stride_channel, add_stride_sample, \
+-            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out); \
++            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, pre, sum_out); \
+     } while (0)
+ 
+-template <bool do_multiply, bool do_add, bool do_scale>
++template <bool do_multiply, bool do_add, bool do_scale, bool do_pre_add = false>
+ static void rms_norm_f32_dispatch(
+         const dim3     blocks_num,
+         const ggml_tensor * x_t,   float * dst,   const int ncols, const int nchannels, const int nsamples,
+@@ -404,7 +427,7 @@ static void rms_norm_f32_dispatch(
+         const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
+         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
+         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
+-        cudaStream_t   stream, const float scale_out = 1.0f) {
++        cudaStream_t   stream, const float scale_out = 1.0f, const float * pre = nullptr, float * sum_out = nullptr) {
+     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
+     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
+ 
+@@ -415,6 +438,9 @@ static void rms_norm_f32_dispatch(
+     // dst is written at row * ncols, i.e. always at a multiple of ncols, so only its base needs checking here
+     bool vec = ncols % 4 == 0 && ncols > 0 && ((uintptr_t) dst & 15) == 0;
+     vec = vec && ggml_cuda_is_aligned(x_t, 16);
++    if constexpr (do_pre_add) {
++        vec = vec && ((uintptr_t) pre & 15) == 0 && ((uintptr_t) sum_out & 15) == 0;
++    }
+     if constexpr (do_multiply) {
+         vec = vec && mul_ncols_packed.z == (uint32_t) ncols
+             && ggml_cuda_is_aligned(mul_t, 16);
+@@ -693,6 +719,39 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
+                           eps, stream);
+ }
+ 
++// add -> rms_norm -> mul in one kernel: the add result (needed later, e.g. the residual stream) and the normalized
++// product are both written; returns false (nothing launched) unless all tensors are plain contiguous f32 rows
++bool ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm, ggml_tensor * mul_tensor) {
++    const ggml_tensor * a = add->src[0];
++    const ggml_tensor * b = add->src[1];
++    if (rms_norm->src[0] != add || (mul_tensor->src[0] != rms_norm && mul_tensor->src[1] != rms_norm)) {
++        return false;
++    }
++    const ggml_tensor * mul_src = mul_tensor->src[0] == rms_norm ? mul_tensor->src[1] : mul_tensor->src[0];
++    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || mul_src->type != GGML_TYPE_F32 ||
++            mul_tensor->type != GGML_TYPE_F32 || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, add) ||
++            !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(add) || !ggml_is_contiguous(mul_tensor) ||
++            !ggml_are_same_shape(mul_tensor, add) || mul_src->nb[0] != sizeof(float)) {
++        return false;
++    }
++    float eps = 0.0f;
++    memcpy(&eps, rms_norm->op_params, sizeof(float));
++
++    const int64_t ne00 = a->ne[0], ne01 = a->ne[1], ne02 = a->ne[2], ne03 = a->ne[3];
++    const int64_t s01 = a->nb[1] / sizeof(float), s02 = a->nb[2] / sizeof(float), s03 = a->nb[3] / sizeof(float);
++
++    const dim3 blocks_num(ne01, MIN(ne02, UINT16_MAX), MIN(ne03, UINT16_MAX));
++    const uint3 zero_packed = make_uint3(0, 0, 0);
++    rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, /*do_pre_add*/true>(
++        blocks_num, a, (float *) mul_tensor->data, ne00, ne02, ne03, s01, s02, s03, eps,
++        mul_src, mul_src->nb[1] / sizeof(float), mul_src->nb[2] / sizeof(float), mul_src->nb[3] / sizeof(float),
++        init_fastdiv_values(mul_src->ne[0]), init_fastdiv_values(mul_src->ne[1]),
++        init_fastdiv_values(mul_src->ne[2]), init_fastdiv_values(mul_src->ne[3]),
++        nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed,
++        ctx.stream(), 1.0f, (const float *) b->data, (float *) add->data);
++    return true;
++}
++
+ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
+                                      ggml_tensor *               dst,
+                                      ggml_tensor *               mul_tensor,
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+index 95618df..c23cc06 100644
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -10,6 +10,8 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor);
+ 
++bool ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm, ggml_tensor * mul_tensor);
++
+ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
+                                      ggml_tensor *               dst,
+                                      ggml_tensor *               mul_tensor,
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index f41438b..b1c4346 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -205,3 +205,178 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+                           out->nb[2], nc, nr, n_t, n_s, stream);
+     }
+ }
++
++// Causal-convolution window update in one kernel: the window of a channel is its nc-1 state columns followed by
++// the n_t new inputs (what CONCAT builds), the convolution is computed on it (SSM_CONV, optionally + SiLU), and the
++// last nc-1 columns of the window are written as the new state (what the CPY of the concat tail into the cache
++// does). With recurrent rollback the states after each of the last n_win tokens are kept: window w (the nc-1 columns
++// ending at token n_t - n_win + w) goes to slot slot_idx[w] (what the SET_ROWS of the overlapping windows does); the
++// tail copy is the case n_win = 1. One thread owns one channel of one sequence: it reads its state before writing it,
++// so the new state may be written over the old one when both have the same element layout.
++struct ssm_conv_window_args {
++    const char * state; int64_t state_nb0, state_nb1, state_nb2;  // [nc-1, nr, n_s]
++    const char * x;     int64_t x_nb0, x_nb1, x_nb2;              // [n_t, nr, n_s]
++    const float * w;    int64_t w_nb1;                            // [nc, nr]
++    char * y;           int64_t y_nb0, y_nb1, y_nb2;              // [nr, n_t, n_s]
++    char * new_state;   int64_t ns_ne[4], ns_nb[4];               // cpy destination, filled in logical order
++    const int32_t * slot_idx; int n_win; int64_t sl_nb[4];        // rollback windows: slots [nc-1, K, nr, n_s] (slot_idx set)
++    int64_t nr, n_t, n_s;
++};
++
++template <bool apply_silu, int nc, bool contiguous_new_state>
++static __global__ void ssm_conv_window_f32(const ssm_conv_window_args a) {
++    const int64_t c = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
++    const int64_t s = blockIdx.x;
++    if (c >= a.nr) {
++        return;
++    }
++    float win[nc - 1 + 32];
++#pragma unroll
++    for (int j = 0; j < nc - 1; j++) {
++        win[j] = *(const float *) (a.state + j*a.state_nb0 + c*a.state_nb1 + s*a.state_nb2);
++    }
++    for (int64_t t = 0; t < a.n_t; t++) {
++        win[nc - 1 + t] = *(const float *) (a.x + t*a.x_nb0 + c*a.x_nb1 + s*a.x_nb2);
++    }
++    float w[nc];
++#pragma unroll
++    for (int j = 0; j < nc; j++) {
++        w[j] = a.w[c*(a.w_nb1/sizeof(float)) + j];
++    }
++    for (int64_t t = 0; t < a.n_t; t++) {
++        float sumf = 0.0f;
++#pragma unroll
++        for (int j = 0; j < nc; j++) {
++            sumf += win[t + j] * w[j];
++        }
++        *(float *) (a.y + c*a.y_nb0 + t*a.y_nb1 + s*a.y_nb2) = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
++    }
++    if (a.slot_idx != nullptr) {
++        for (int w = 0; w < a.n_win; w++) {
++            char * d = a.new_state + a.slot_idx[w]*a.sl_nb[1] + c*a.sl_nb[2] + s*a.sl_nb[3];
++            const int64_t t0 = a.n_t - (a.n_win - 1) + w;  // first column of window w
++#pragma unroll
++            for (int j = 0; j < nc - 1; j++) {
++                *(float *) (d + j*a.sl_nb[0]) = win[t0 + j];
++            }
++        }
++        return;
++    }
++    // new state element (j, c, s) of the window tail -> logical index of the cpy -> destination coordinates
++    if constexpr (contiguous_new_state) {
++        float * ns = (float *) a.new_state + (nc - 1)*(c + a.nr*s);
++#pragma unroll
++        for (int j = 0; j < nc - 1; j++) {
++            ns[j] = win[a.n_t + j];
++        }
++        return;
++    }
++#pragma unroll
++    for (int j = 0; j < nc - 1; j++) {
++        int64_t idx = j + (nc - 1)*(c + a.nr*s);
++        const int64_t i0 = idx % a.ns_ne[0]; idx /= a.ns_ne[0];
++        const int64_t i1 = idx % a.ns_ne[1]; idx /= a.ns_ne[1];
++        const int64_t i2 = idx % a.ns_ne[2]; idx /= a.ns_ne[2];
++        *(float *) (a.new_state + i0*a.ns_nb[0] + i1*a.ns_nb[1] + i2*a.ns_nb[2] + idx*a.ns_nb[3]) = win[a.n_t + j];
++    }
++}
++
++static bool ggml_cuda_ranges_overlap_t(const ggml_tensor * a, const ggml_tensor * b) {
++    const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
++    const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
++    return a0 < b1 && b0 < a1;
++}
++
++bool ggml_cuda_op_ssm_conv_window_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, const ggml_tensor * cpy,
++                                        const ggml_tensor * conv, const ggml_tensor * silu, bool check_only) {
++    const ggml_tensor * state = concat->src[0];
++    const ggml_tensor * x     = concat->src[1];
++    const ggml_tensor * w     = conv->src[1];
++    const bool rollback = cpy->op == GGML_OP_SET_ROWS;   // windows -> slots (see the kernel), else the tail copy
++    const ggml_tensor * tail  = cpy->src[0];
++    const ggml_tensor * dst   = rollback ? cpy->src[2] : cpy->src[1];
++    const ggml_tensor * sidx  = rollback ? cpy->src[1] : nullptr;
++    const ggml_tensor * out   = silu ? silu : conv;
++
++    const int64_t nc = w->ne[0], nr = w->ne[1], n_t = x->ne[0], n_s = x->ne[2];
++    const bool shapes_ok =
++        ((const int32_t *) concat->op_params)[0] == 0 && conv->src[0] == concat &&
++        state->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        out->type == GGML_TYPE_F32 && tail->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) &&
++        state->ne[0] == nc - 1 && state->ne[1] == nr && state->ne[2] == n_s && state->ne[3] == 1 &&
++        x->ne[1] == nr && x->ne[3] == 1 && n_t >= 1 && n_t <= 32 &&
++        tail->view_src == concat && out->ne[0] == nr && out->ne[1] == n_t && out->ne[2] == n_s && (nc == 4 || nc == 3);
++    // the tail: [nc-1, nr, n_s] from column n_t of the window; the rollback windows: [nc-1, n_win, nr, n_s], window w
++    // from column n_t - (n_win - 1) + w (stride one element), slots [nc-1, K, nr, n_s], indices I32 [n_win]
++    const int64_t n_win = rollback ? tail->ne[1] : 1;
++    const bool write_ok = rollback ?
++        sidx->type == GGML_TYPE_I32 && ggml_is_contiguous(sidx) && sidx->ne[0] == n_win && ggml_nelements(sidx) == n_win &&
++        n_win >= 1 && n_win <= n_t + 1 && tail->view_offs == (size_t) (n_t - (n_win - 1))*concat->nb[0] &&
++        tail->ne[0] == nc - 1 && tail->ne[2] == nr && tail->ne[3] == n_s &&
++        tail->nb[0] == concat->nb[0] && tail->nb[1] == concat->nb[0] && tail->nb[2] == concat->nb[1] && tail->nb[3] == concat->nb[2] &&
++        dst->ne[0] == nc - 1 && dst->ne[2] == nr && dst->ne[3] == n_s :
++        tail->view_offs == (size_t) n_t*concat->nb[0] &&
++        tail->ne[0] == nc - 1 && tail->ne[1] == nr && tail->ne[2] == n_s && tail->ne[3] == 1 &&
++        tail->nb[1] == concat->nb[1] && tail->nb[2] == concat->nb[2] &&
++        ggml_nelements(dst) == ggml_nelements(tail);
++    if (!shapes_ok || !write_ok) {
++        return false;
++    }
++    // Writes may overlap the inputs only element by element: thread (c, s) first reads all its inputs, then writes,
++    // and touches no other channel. The new state may lie over the old state (same layout), the output over x
++    // (out[c, t, s] at the address of x[t, c, s]). A state that the outputs would overwrite otherwise (e.g. a gathered
++    // copy whose memory the allocator gave to the convolution output) is first copied to a scratch buffer; any other
++    // overlap keeps the unfused path.
++    const bool new_state_over_state = !rollback && dst->data == state->data && ggml_is_contiguous(dst) && ggml_is_contiguous(state);
++    const bool out_over_x = out->data == x->data && out->nb[0] == x->nb[1] && out->nb[1] == x->nb[0] && out->nb[2] == x->nb[2];
++    const bool stage_state = (ggml_cuda_ranges_overlap_t(dst, state) && !new_state_over_state) || ggml_cuda_ranges_overlap_t(out, state);
++    if ((stage_state && !ggml_is_contiguous(state)) ||
++            (ggml_cuda_ranges_overlap_t(out, x) && !out_over_x) ||
++            ggml_cuda_ranges_overlap_t(dst, x) || ggml_cuda_ranges_overlap_t(out, dst)) {
++        return false;
++    }
++    if (check_only) {
++        return true;
++    }
++
++    ssm_conv_window_args a;
++    a.state = (const char *) state->data; a.state_nb0 = state->nb[0]; a.state_nb1 = state->nb[1]; a.state_nb2 = state->nb[2];
++    ggml_cuda_pool_alloc<char> state_copy(ctx.pool());
++    if (stage_state) {
++        state_copy.alloc(ggml_nbytes(state));
++        CUDA_CHECK(cudaMemcpyAsync(state_copy.get(), state->data, ggml_nbytes(state), cudaMemcpyDeviceToDevice, ctx.stream()));
++        a.state = state_copy.get();
++    }
++    a.x     = (const char *) x->data;     a.x_nb0 = x->nb[0];         a.x_nb1 = x->nb[1];         a.x_nb2 = x->nb[2];
++    a.w     = (const float *) w->data;    a.w_nb1 = w->nb[1];
++    a.y     = (char *) out->data;         a.y_nb0 = out->nb[0];       a.y_nb1 = out->nb[1];       a.y_nb2 = out->nb[2];
++    a.new_state = (char *) dst->data;
++    for (int i = 0; i < 4; i++) {
++        a.ns_ne[i] = dst->ne[i];
++        a.ns_nb[i] = dst->nb[i];
++    }
++    a.slot_idx = rollback ? (const int32_t *) sidx->data : nullptr;
++    a.n_win = (int) n_win;
++    for (int i = 0; i < 4; i++) {
++        a.sl_nb[i] = dst->nb[i];
++    }
++    a.nr = nr; a.n_t = n_t; a.n_s = n_s;
++
++    const int threads = 128;
++    const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
++    cudaStream_t stream = ctx.stream();
++    auto launch = [&](auto silu_c, auto nc_c, auto contig_c) {
++        ssm_conv_window_f32<decltype(silu_c)::value, decltype(nc_c)::value, decltype(contig_c)::value><<<blocks, threads, 0, stream>>>(a);
++    };
++    using T = std::true_type;
++    using F = std::false_type;
++    const bool contig = ggml_is_contiguous(dst);
++    if (silu) {
++        if (nc == 4) { contig ? launch(T{}, std::integral_constant<int, 4>{}, T{}) : launch(T{}, std::integral_constant<int, 4>{}, F{}); }
++        else         { contig ? launch(T{}, std::integral_constant<int, 3>{}, T{}) : launch(T{}, std::integral_constant<int, 3>{}, F{}); }
++    } else {
++        if (nc == 4) { contig ? launch(F{}, std::integral_constant<int, 4>{}, T{}) : launch(F{}, std::integral_constant<int, 4>{}, F{}); }
++        else         { contig ? launch(F{}, std::integral_constant<int, 3>{}, T{}) : launch(F{}, std::integral_constant<int, 3>{}, F{}); }
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
+index 8514ca8..f1cf5be 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cuh
++++ b/ggml/src/ggml-cuda/ssm-conv.cuh
+@@ -1,3 +1,8 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
++
++// CONCAT(state, x) -> CPY(window tail -> cache) or SET_ROWS(rollback windows -> slots) -> SSM_CONV (-> SiLU) as one
++// kernel; false (nothing launched) if unsupported; check_only: only whether it is supported
++bool ggml_cuda_op_ssm_conv_window_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, const ggml_tensor * cpy,
++                                        const ggml_tensor * conv, const ggml_tensor * silu, bool check_only = false);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index edf1ca7..6c1bc89 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -497,7 +497,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_n_rs();
+ 
+-    if (s_copy) {
++    if (s_copy && s_copy->buffer) {  // not allocated when the graph reads the states in place
+         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
+         int32_t * data = (int32_t *) s_copy->data;
+ 
+@@ -523,6 +523,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+ 
+     res &= head == mctx->get_head();
+     res &= rs_z == mctx->get_rs_z();
++    res &= copy_identity == mctx->s_copy_is_identity();
+ 
+     return res;
+ }
+@@ -1213,7 +1214,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {  // not allocated when the graph reads the states in place
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1244,6 +1245,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->copy_identity == mctx->get_recr()->s_copy_is_identity();
+ 
+     return res;
+ }
+@@ -1261,7 +1263,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {  // not allocated when the graph reads the states in place
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1291,6 +1293,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->copy_identity == mctx->get_recr()->s_copy_is_identity();
+ 
+     return res;
+ }
+@@ -1320,7 +1323,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {  // not allocated when the graph reads the states in place
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1364,6 +1367,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
+ 
+     res &= inp_rs->head == mctx->get_recr()->get_head();
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
++    res &= inp_rs->copy_identity == mctx->get_recr()->s_copy_is_identity();
+ 
+     return res;
+ }
+@@ -3932,7 +3936,8 @@ ggml_tensor * llm_graph_context::build_rs(
+            uint32_t   rs_head,
+            uint32_t   rs_size,
+             int32_t   rs_zero,
+-        const llm_graph_get_rows_fn & get_state_rows) const {
++        const llm_graph_get_rows_fn & get_state_rows,
++               bool   copy_identity) const {
+ 
+     GGML_UNUSED(rs_size);
+     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+@@ -3942,6 +3947,11 @@ ggml_tensor * llm_graph_context::build_rs(
+     ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+     ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
+ 
++    // every cell is its own source: the ubatch states are read in place and the extra states stay where they are
++    if (copy_identity && !get_state_rows) {
++        return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
++    }
++
+     // copy states
+     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
+     // one gather of the states i0..n_rs (ubatch states then extra states), sized by n_rs so the reserve covers every split
+@@ -3984,6 +3994,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+ 
+     inp->head = mctx_cur->get_head();
+     inp->rs_z = mctx_cur->get_rs_z();
++    inp->copy_identity = mctx_cur->s_copy_is_identity();
+ 
+     return inp;
+ }
+@@ -4010,7 +4021,7 @@ ggml_tensor * llm_graph_context::build_rs(
+ 
+     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
+                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+-                    get_state_rows);
++                    get_state_rows, inp->copy_identity);
+ }
+ 
+ ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index e1804fb..cf6fa5c 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -317,6 +317,9 @@ public:
+     // used in view offsets, need to match for valid graph reuse
+     uint32_t head;
+     int32_t rs_z;
++
++    // the states are read in place instead of gathered (identity copy), part of the graph topology
++    bool copy_identity = false;
+ };
+ 
+ class llm_graph_input_cross_embd : public llm_graph_input_i {
+@@ -1425,7 +1428,8 @@ struct llm_graph_context {
+                uint32_t   rs_head,
+                uint32_t   rs_size,
+                 int32_t   rs_zero,
+-            const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
++            const llm_graph_get_rows_fn & get_state_rows = nullptr,
++                   bool   copy_identity = false) const;
+ 
+     llm_graph_input_rs * build_rs_inp() const;
+ 
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 9213ac1..3c4c7f0 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -1360,7 +1360,21 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
+     return mem->p_l[il];
+ }
+ 
+-int32_t llama_memory_recurrent_context::s_copy(int i) const {
++bool llama_memory_recurrent_context::s_copy_is_identity() const {
++    // with rollback snapshots the sources change after every rollback, and the graph topology would flip with them
++    // (a rebuild each time): keep the gather path, which serves both cases
++    if (mem->n_rs_seq > 0) {
++        return false;
++    }
++    for (uint32_t i = 0; i < get_n_rs(); ++i) {
++        if (s_copy_src(i) != (int32_t) (get_head() + i)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++int32_t llama_memory_recurrent_context::s_copy_src(int i) const {
+     const uint32_t cell_idx = i + mem->head;
+     const int32_t  src0     = mem->cells[cell_idx].src0;
+ 
+@@ -1373,9 +1387,23 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
+         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
+             idx = mem->rs_idx[seq];
+-            // reset rollback idx
+-            mem->rs_idx[seq] = 0;
+         }
+     }
+     return (int32_t)(idx * mem->size) + src0;
+ }
++
++int32_t llama_memory_recurrent_context::s_copy(int i) const {
++    const int32_t src = s_copy_src(i);
++
++    if (mem->n_rs_seq != 0) {
++        const uint32_t cell_idx = i + mem->head;
++        if (!mem->cells[cell_idx].seq_id.empty()) {
++            const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
++            if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
++                // reset rollback idx
++                mem->rs_idx[seq] = 0;
++            }
++        }
++    }
++    return src;
++}
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 6442fc1..26408e4 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -187,6 +187,13 @@ public:
+ 
+     int32_t s_copy(int i) const;
+ 
++    // every cell of the ubatch is its own copy source: gathering the states is then a no-op
++    // (reads the sources without consuming the rollback index, unlike s_copy())
++    bool s_copy_is_identity() const;
++
++    // copy source of cell i, without side effects
++    int32_t s_copy_src(int i) const;
++
+ private:
+     const llama_memory_status status;
+ 

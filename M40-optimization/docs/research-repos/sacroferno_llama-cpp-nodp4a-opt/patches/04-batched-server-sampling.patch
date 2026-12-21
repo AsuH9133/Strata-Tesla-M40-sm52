@@ -1,0 +1,2379 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 16537d5..adb9697 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4141,6 +4141,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.n_max = value;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
++    add_opt(common_arg(
++        {"--spec-draft-vocab"}, "FILE",
++        "MTP: restrict the draft head to the token ids in FILE (whitespace separated); the verification stays exact",
++        [](common_params & params, const std::string & value) {
++            params.speculative.draft.vocab = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
+     add_opt(common_arg(
+         {"--spec-draft-n-min"}, "N",
+         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
+diff --git a/common/common.h b/common/common.h
+index e970fb3..e9acf4d 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -329,6 +329,7 @@ struct common_params_model {
+ // draft-model-based speculative decoding parameters
+ struct common_params_speculative_draft {
+     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
++    std::string vocab; // MTP: file of token ids (whitespace separated) the draft head is restricted to (empty: all)
+     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+ 
+     float p_split = 0.1f; // speculative decoding split probability
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index e6290ea..9417367 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2825,6 +2825,18 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+ 
++        if (!params.speculative.draft.vocab.empty()) {
++            std::ifstream f(params.speculative.draft.vocab);
++            std::vector<llama_token> ids;
++            for (llama_token t; f >> t; ) {
++                ids.push_back(t);
++            }
++            if (ids.empty() || llama_model_set_mtp_draft_vocab(model_tgt, ids.data(), (int32_t) ids.size()) != 0) {
++                LOG_ERR("%s: failed to set the MTP draft vocabulary from '%s'\n", __func__, params.speculative.draft.vocab.c_str());
++                return;
++            }
++        }
++
+         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
+         if (ctx_dft == nullptr) {
+             LOG_ERR("%s: failed to create MTP context\n", __func__);
+diff --git a/include/llama.h b/include/llama.h
+index 3877b69..22aed30 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -38,6 +38,12 @@
+ 
+ #define LLAMA_TOKEN_NULL -1
+ 
++// Batch token id that stands for the token the backend sampler of the entry's sequence selected in the previous
++// llama_decode() of the context. The token stays on the device, so a step can be queued before the host knows its
++// input. All entries of a batch are such entries or none, with at most one entry per sequence.
++// See llama_get_sampled_input_ith().
++#define LLAMA_TOKEN_SAMPLED -2
++
+ #define LLAMA_FILE_MAGIC_GGLA 0x67676c61u // 'ggla'
+ #define LLAMA_FILE_MAGIC_GGSN 0x6767736eu // 'ggsn'
+ #define LLAMA_FILE_MAGIC_GGSQ 0x67677371u // 'ggsq'
+@@ -599,6 +605,12 @@ extern "C" {
+ 
+     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
++
++    // Vocabulary of the MTP draft head: the draft computes the logits of these tokens only (the rows of the output
++    // matrix are gathered once) and the other tokens get -inf. A smaller vocabulary makes the draft cheaper; drafts
++    // stay proposals, so with exact verification the generated text does not change. Call before the MTP context is
++    // created. n = 0 restores the full vocabulary. Returns 0 on success.
++    LLAMA_API int32_t llama_model_set_mtp_draft_vocab(struct llama_model * model, const llama_token * ids, int32_t n);
+     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+@@ -1181,6 +1193,15 @@ extern "C" {
+     // Returns LLAMA_TOKEN_NULL if no token was sampled.
+     LLAMA_API llama_token llama_get_sampled_token_ith(struct llama_context * ctx, int32_t i);
+ 
++    // Get the token that the LLAMA_TOKEN_SAMPLED entry i of the last decoded batch stood for.
++    // Waits only until the previous decode sampled it, not for the last decode to finish.
++    // Returns LLAMA_TOKEN_NULL if entry i is not such an entry.
++    LLAMA_API llama_token llama_get_sampled_input_ith(struct llama_context * ctx, int32_t i);
++
++    // Whether LLAMA_TOKEN_SAMPLED entries are read on the device, without a round trip through the host
++    // (the token embedding table is in device memory). Otherwise they still work, but a decode waits for the previous one.
++    LLAMA_API bool llama_sampled_input_on_device(const struct llama_context * ctx);
++
+     // Get the backend sampled probabilities for the ith token
+     // The index matches llama_get_sampled_token_ith().
+     // Returns NULL if no probabilities were generated.
+@@ -1375,11 +1396,18 @@ extern "C" {
+ 
+     typedef void * llama_sampler_context_t;
+ 
++    // the tensors hold one column per sampled output: logits/probs/candidates [n, n_cols], sampled [n_cols]
++    // (n_cols = logits->ne[1]); a sampler applies the same operations to every column
+     struct llama_sampler_data {
+         struct ggml_tensor * logits;
+         struct ggml_tensor * probs;
+         struct ggml_tensor * sampled;
+         struct ggml_tensor * candidates;
++
++        // owners[c] is the sampler whose state feeds column c (inputs such as random numbers or token counts are
++        // written by the owner of their column); all owners have the configuration of the applied sampler
++        // NULL: the applied sampler owns every column
++        struct llama_sampler * const * owners;
+     };
+ 
+     // user code can implement the interface below in order to create custom llama_sampler
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index f84c6d5..621ac34 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -62,6 +62,31 @@ bool llama_batch_allocr::init(
+     const bool has_state = batch_inp.tokens[0].has_state;
+     const bool has_row   = batch_inp.tokens[0].embd_row >= 0;
+ 
++    // LLAMA_TOKEN_SAMPLED entries: all entries or none, plain token entries, at most one per sequence
++    token_fb = batch_inp.tokens[0].id == LLAMA_TOKEN_SAMPLED;
++    {
++        std::bitset<LLAMA_MAX_SEQ> fb_seqs;
++        for (int32_t i = 0; i < n_tok; ++i) {
++            const auto & t = batch_inp.tokens[i];
++            if ((t.id == LLAMA_TOKEN_SAMPLED) != token_fb) {
++                LLAMA_LOG_ERROR("%s: LLAMA_TOKEN_SAMPLED entries cannot be mixed with other entries\n", __func__);
++                return false;
++            }
++            if (token_fb) {
++                if (t.has_embd || t.has_state || t.embd_row >= 0 || t.seq_ids.size() != 1) {
++                    LLAMA_LOG_ERROR("%s: entry %d: a LLAMA_TOKEN_SAMPLED entry has no embedding and one sequence\n", __func__, i);
++                    return false;
++                }
++                const llama_seq_id s = *t.seq_ids.begin();
++                if (s < 0 || s >= LLAMA_MAX_SEQ || fb_seqs.test(s)) {
++                    LLAMA_LOG_ERROR("%s: entry %d: at most one LLAMA_TOKEN_SAMPLED entry per sequence\n", __func__, i);
++                    return false;
++                }
++                fb_seqs.set(s);
++            }
++        }
++    }
++
+     for (int32_t i = 0; i < n_tok; ++i) {
+         const bool is_tok = batch_inp.tokens[i].id != LLAMA_TOKEN_NULL;
+         const bool is_emb = batch_inp.tokens[i].has_embd;
+@@ -125,7 +150,7 @@ bool llama_batch_allocr::init(
+                 token_vec[i] = 0; // placeholder
+                 continue;
+             }
+-            const llama_token id = batch_inp.tokens[i].id;
++            const llama_token id = token_fb ? 0 : batch_inp.tokens[i].id; // placeholder, the id is read on the device
+             if (id < 0 || id >= batch_inp.n_vocab) {
+                 LLAMA_LOG_ERROR("%s: invalid token[%d] = %d\n", __func__, i, id);
+                 return false;
+@@ -638,7 +663,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+     return ubatch_add(idxs, idxs.size(), false);
+ }
+ 
+-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
++llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool consecutive) {
+     if (sequential && has_cpl) {
+         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
+ 
+@@ -665,9 +690,10 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+             }
+         }
+ 
+-        // accept only increasing sequence ids
++        // accept only increasing sequence ids (without gaps if consecutive)
+         if (sequential) {
+-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
++            const llama_seq_id seq_id = batch.seq_id[i][0];
++            add = add && (cur_seq_set.empty() || (consecutive ? seq_id == last_seq_id + 1 : seq_id > last_seq_id));
+         }
+ 
+         if (add) {
+@@ -853,6 +879,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+ 
+ void llama_batch_allocr::clear() {
+     n_outputs = 0;
++    token_fb  = false;
+ 
+     batch = {};
+ 
+@@ -1007,6 +1034,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
+         /*.data         =*/ std::move(udata),
+     };
++    res.b_token_fb = token_fb;
+ 
+     if (debug > 0) {
+         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);
+@@ -1259,7 +1287,7 @@ bool llama_batch_ext::set_token_id(int32_t idx, llama_token id) {
+     if (idx < 0 || idx >= (int32_t) tokens.size()) {
+         return false;
+     }
+-    if (id < 0 || id >= n_vocab) {
++    if ((id < 0 && id != LLAMA_TOKEN_SAMPLED) || id >= n_vocab) {
+         return false;
+     }
+     tokens[idx].id = id;
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index d236139..826eacf 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -82,6 +82,10 @@ struct llama_ubatch {
+ 
+     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
+     std::shared_ptr<data_t> data;
++
++    // all tokens are LLAMA_TOKEN_SAMPLED entries: the token ids (placeholders in `token`) are read on the device
++    // from the sampled tokens of the previous decode, row = seq_id
++    uint32_t b_token_fb = 0;
+ };
+ 
+ // crash if a mixed ubatch reaches code that expects only tokens or only embd
+@@ -187,7 +191,8 @@ public:
+     // make ubatches of equal-length sequences sets
+     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
+     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
+-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
++    // sequential: the sequences are separate streams, taken in increasing order; consecutive: without gaps in the ids
++    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool consecutive = true);
+ 
+     // sequence-set-wise split - each ubatch contains a single sequence-set
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+@@ -197,6 +202,9 @@ public:
+     // TODO: support embeddings if needed in the future
+     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
+ 
++    // all entries of the batch are LLAMA_TOKEN_SAMPLED entries
++    bool get_token_fb() const { return token_fb; }
++
+ private:
+     void clear();
+ 
+@@ -218,6 +226,8 @@ private:
+ 
+     const bool allow_mixed;
+ 
++    bool token_fb = false; // see get_token_fb()
++
+     uint32_t n_embd;
+     uint32_t n_embd_state;
+     uint32_t n_seq_max;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index eb97569..3404cbb 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -17,6 +17,7 @@
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
++#include <set>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+@@ -754,6 +755,8 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+ void llama_context::sched_new(size_t max_nodes, bool parallel) {
+     sched.reset(ggml_backend_sched_new(
+             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, parallel, cparams.op_offload));
++    sched_max_nodes = max_nodes;
++    sched_parallel  = parallel;
+ 
+     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+@@ -785,7 +788,12 @@ void llama_context::sched_reserve() {
+     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+     gf_res_prev_active = nullptr;
+ 
+-    sched_new(max_nodes, cparams.pipeline_parallel);
++    // the scheduler is rebuilt only when its construction parameters change; otherwise the worst-case graphs are
++    // planned again on the existing one, whose compute buffers are kept and only grow if the new plan needs more
++    // (e.g. a new sampler chain with the same structure costs no buffer reallocation)
++    if (!sched || sched_max_nodes != max_nodes || sched_parallel != cparams.pipeline_parallel) {
++        sched_new(max_nodes, cparams.pipeline_parallel);
++    }
+ 
+     llama_memory_context_ptr mctx;
+     if (memory) {
+@@ -832,6 +840,12 @@ void llama_context::sched_reserve() {
+             }
+         }
+ 
++        // the memory splits ubatches with gaps between their streams only if the graph attends over the covering range
++        if (memory && mctx) {
++            memory->set_stream_gaps(mctx->attn_handles_stream_gaps());
++            LLAMA_LOG_DEBUG("%s: ubatch streams with gaps: %s\n", __func__, mctx->attn_handles_stream_gaps() ? "yes" : "no");
++        }
++
+         n_splits_pp        = ggml_backend_sched_get_n_splits(sched.get());
+         n_nodes_pp         = ggml_graph_n_nodes(gf);
+         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
+@@ -1529,6 +1543,67 @@ void llama_context::set_warmup(bool value) {
+     cparams.warmup = value;
+ }
+ 
++void llama_context::sampled_fb_alloc() {
++    if (sampled_fb != nullptr) {
++        return;
++    }
++
++    ggml_backend_dev_t dev = model.dev_output();
++    ggml_backend_t backend = backend_from_dev(dev);
++    if (backend == nullptr) {
++        return;
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_sampled_fb.reset(ggml_init(params));
++    ggml_tensor * t = ggml_new_tensor_2d(ctx_sampled_fb.get(), GGML_TYPE_I32, 1, cparams.n_seq_max);
++    ggml_set_name(t, "sampled_fb");
++
++    buf_sampled_fb.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_sampled_fb.get(), ggml_backend_dev_buffer_type(dev)));
++    if (!buf_sampled_fb) {
++        LLAMA_LOG_WARN("%s: failed to allocate the sampled token buffer, LLAMA_TOKEN_SAMPLED is not available\n", __func__);
++        ctx_sampled_fb.reset();
++        return;
++    }
++    ggml_backend_buffer_clear(buf_sampled_fb.get(), 0);
++
++    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
++    buf_sampled_fb_host.reset(ggml_backend_buft_alloc_buffer(host_buft ? host_buft : ggml_backend_cpu_buffer_type(), ggml_nbytes(t)));
++    ev_sampled_fb.reset(ggml_backend_event_new(dev));
++
++    sampled_fb         = t;
++    sampled_fb_backend = backend;
++    sampled_fb_valid.assign(cparams.n_seq_max, 0);
++}
++
++bool llama_context::sampled_input_on_device() const {
++    const ggml_tensor * tok_embd = model.tok_embd;
++    return sampled_fb != nullptr && tok_embd != nullptr && tok_embd->buffer != nullptr &&
++        !ggml_backend_buffer_is_host(tok_embd->buffer);
++}
++
++llama_token llama_context::get_sampled_input_ith(int32_t idx) {
++    if (idx < 0) {
++        idx += (int32_t) sampled_fb_inp_seq.size();
++    }
++    if (idx < 0 || idx >= (int32_t) sampled_fb_inp_seq.size()) {
++        return LLAMA_TOKEN_NULL;
++    }
++
++    if (ev_sampled_fb) {
++        ggml_backend_event_synchronize(ev_sampled_fb.get());
++    } else {
++        synchronize();
++    }
++
++    const llama_token * rows = (const llama_token *) ggml_backend_buffer_get_base(buf_sampled_fb_host.get());
++    return rows[sampled_fb_inp_seq[idx]];
++}
++
+ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+     if (!sampler && sampling.samplers.count(seq_id) == 0) {
+         return true;
+@@ -1560,9 +1635,21 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+ 
+         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+ 
++        // a sampler with the graph of an already set one joins its group: the graph bound and the reserved graphs do not
++        // change (the compute buffer grows on demand if the group needs more), see graph_max_nodes
++        const auto & signature = llama_sampler_backend_signature(sampler);
++        bool known = false;
++        for (const auto & [s, other] : sampling.samplers) {
++            known = known || (s != seq_id && llama_sampler_backend_signature(other) == signature);
++        }
++
+         sampling.samplers[seq_id] = sampler;
+ 
+-        sched_need_reserve = true;
++        sampled_fb_alloc();
++
++        if (!known) {
++            sched_need_reserve = true;
++        }
+ 
+         return true;
+     }
+@@ -1579,10 +1666,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+         return false;
+     }
+ 
++    // removing a sampler shrinks the graph: the reserved graphs and buffers stay sufficient
+     sampling.samplers.erase(seq_id);
+ 
+-    sched_need_reserve = true;
+-
+     return true;
+ }
+ 
+@@ -2037,6 +2123,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         return -1;
+     }
+ 
++    // LLAMA_TOKEN_SAMPLED entries read the tokens the previous decode sampled on the device
++    const bool token_fb = balloc->get_token_fb();
++    if (token_fb) {
++        if (sampled_fb == nullptr) {
++            LLAMA_LOG_ERROR("%s: LLAMA_TOKEN_SAMPLED entries need backend sampling\n", __func__);
++            return -1;
++        }
++        for (const auto & tok : batch_inp.tokens) {
++            const llama_seq_id s = *tok.seq_ids.begin();
++            if (s >= (llama_seq_id) sampled_fb_valid.size() || !sampled_fb_valid[s]) {
++                LLAMA_LOG_ERROR("%s: LLAMA_TOKEN_SAMPLED entry of seq_id %d: the previous decode sampled no token of it\n", __func__, s);
++                return -1;
++            }
++        }
++    }
++    sampled_fb_inp_seq.clear();
++    if (token_fb) {
++        for (const auto & tok : batch_inp.tokens) {
++            sampled_fb_inp_seq.push_back(*tok.seq_ids.begin());
++        }
++        // the host learns the tokens as soon as the previous decode is done, while this one is already queued
++        ggml_backend_tensor_get_async(sampled_fb_backend, sampled_fb, ggml_backend_buffer_get_base(buf_sampled_fb_host.get()), 0, ggml_nbytes(sampled_fb));
++        if (ev_sampled_fb) {
++            ggml_backend_event_record(ev_sampled_fb.get(), sampled_fb_backend);
++        }
++    }
++    std::fill(sampled_fb_valid.begin(), sampled_fb_valid.end(), 0);
++
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+ 
+@@ -2206,6 +2320,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+         }
+ 
++        // the graph keeps the sampled token of each sequence with an output on the device
++        if (sampled_fb != nullptr) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                const llama_seq_id s = ubatch.seq_id[i][0];
++                if (ubatch.output[i] && sampling.samplers.count(s) && s < (llama_seq_id) sampled_fb_valid.size()) {
++                    sampled_fb_valid[s] = 1;
++                }
++            }
++        }
++
+         // plot the computation graph in dot format (for debugging purposes)
+         //if (n_past%100 == 0) {
+         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
+@@ -2729,9 +2853,17 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+         }
+     }
+ 
+-    // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+-    for (const auto & [seq_id, sampler] : sampling.samplers) {
+-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
++    // bound for llm_graph_context::build_sampling: one chain per distinct sampler graph (signature), plus the row gather
++    // and, per possible column (n_seq_max sequences), the views of the outputs, the reshapes and the copy of the token;
++    // it does not depend on how many sequences share a signature, so samplers that join a group need no new reserve
++    if (!sampling.samplers.empty()) {
++        std::set<std::string> signatures;
++        for (const auto & [seq_id, sampler] : sampling.samplers) {
++            if (signatures.insert(llama_sampler_backend_signature(sampler)).second) {
++                res += llama_sampler_backend_n_nodes(sampler) + 16;
++            }
++        }
++        res += 16 * cparams.n_seq_max * cparams.n_outputs_max_per_seq;
+     }
+ 
+     if (cparams.training) {
+@@ -2896,6 +3028,7 @@ llm_graph_params llama_context::graph_params(
+         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
++        /*.sampled_fb  =*/ sampled_fb,
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+@@ -4548,6 +4681,14 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
+     return ctx->get_sampled_token_ith(i);
+ }
+ 
++llama_token llama_get_sampled_input_ith(llama_context * ctx, int32_t i) {
++    return ctx->get_sampled_input_ith(i);
++}
++
++bool llama_sampled_input_on_device(const llama_context * ctx) {
++    return ctx->sampled_input_on_device();
++}
++
+ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
+     ctx->synchronize();
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 39c5619..eac8a99 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -97,6 +97,8 @@ struct llama_context {
+ 
+     llama_token * get_sampled_tokens() const;
+     llama_token   get_sampled_token_ith(int32_t idx);
++    llama_token   get_sampled_input_ith(int32_t idx);
++    bool          sampled_input_on_device() const;
+ 
+     float * get_sampled_logits_ith(int32_t idx);
+     size_t  get_sampled_logits_count(int32_t idx);
+@@ -376,6 +378,8 @@ private:
+     std::vector<swap_info> output_swaps;
+ 
+     ggml_backend_sched_ptr sched;
++    size_t sched_max_nodes = 0;     // construction parameters of sched, set in sched_new()
++    bool   sched_parallel  = false;
+ 
+     bool sched_need_reserve = true;
+ 
+@@ -445,6 +449,19 @@ private:
+     ggml_backend_event_ptr ev_layer_inp_read;
+     bool ev_layer_inp_read_recorded = false;
+ 
++    // sampled token buffer on the output device, I32 [1, n_seq_max]: the last backend-sampled token of each sequence,
++    // the input of LLAMA_TOKEN_SAMPLED entries
++    ggml_context_ptr          ctx_sampled_fb;
++    ggml_backend_buffer_ptr   buf_sampled_fb;
++    ggml_tensor *             sampled_fb = nullptr;
++    ggml_backend_t            sampled_fb_backend = nullptr;
++    ggml_backend_buffer_ptr   buf_sampled_fb_host; // host copy of the buffer as read by the last LLAMA_TOKEN_SAMPLED batch
++    ggml_backend_event_ptr    ev_sampled_fb;       // recorded after that copy
++    std::vector<uint8_t>      sampled_fb_valid;    // [n_seq_max] the last decode sampled a token of the sequence
++    std::vector<llama_seq_id> sampled_fb_inp_seq;  // sequence of each entry of the last batch if it was a LLAMA_TOKEN_SAMPLED batch
++
++    void sampled_fb_alloc();
++
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 6c1bc89..0dffcd3 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -130,12 +130,21 @@ static llm_attn_mask build_attn_inp_attn_mask(
+ // impl
+ 
+ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+-    if (ubatch->token) {
++    if (ubatch->token && !fb_seq) {
+         const int64_t n_tokens = ubatch->n_tokens;
+ 
+         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
+     }
+ 
++    if (fb_seq) {
++        GGML_ASSERT(ubatch->b_token_fb);
++        std::vector<int32_t> rows(ubatch->n_tokens);
++        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
++            rows[i] = ubatch->seq_id[i][0];
++        }
++        ggml_backend_tensor_set(fb_seq, rows.data(), 0, ggml_nbytes(fb_seq));
++    }
++
+     if (ubatch->embd_row && embd_rows) {
+         const int64_t n_tokens = ubatch->n_tokens;
+ 
+@@ -202,6 +211,7 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+     res &= (!mixed_embd)   || mixed_embd->ne[1]   == params.ubatch.n_tokens;
+     res &= (!scale_rows) || scale_rows->ne[1] == params.ubatch.n_tokens;
+     res &= (!params.ubatch.embd_row) || (embd_rows && embd_rows->ne[0] == params.ubatch.n_tokens);
++    res &= (params.ubatch.b_token_fb != 0) == (fb_seq != nullptr);
+ 
+     return res;
+ }
+@@ -639,6 +649,32 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
+     }
+ }
+ 
++// I32 [n_stream_ubatch]: positions of the ubatch streams in the covering range of the K/V views, only when the streams
++// have gaps; shared by the attention inputs on the cache (see llm_graph_context::build_attn_mha_streams)
++static ggml_tensor * build_input_strm_pos(ggml_context * ctx, const llama_kv_cache_context * mctx, const llama_cparams & cparams) {
++    if (cparams.kv_unified || mctx->get_n_stream_range() == mctx->get_n_stream_ubatch()) {
++        return nullptr;
++    }
++
++    ggml_tensor * res = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, mctx->get_n_stream_ubatch());
++    ggml_set_input(res);
++    ggml_set_name(res, "attn_inp_strm_pos");
++
++    return res;
++}
++
++static void set_input_strm_pos(ggml_tensor * strm_pos, const llama_kv_cache_context * mctx) {
++    if (strm_pos && strm_pos->buffer) {
++        mctx->set_input_stream_pos(strm_pos);
++    }
++}
++
++static bool can_reuse_strm_pos(const ggml_tensor * strm_pos, const llama_kv_cache_context * mctx, const llama_cparams & cparams) {
++    const bool gaps = !cparams.kv_unified && mctx->get_n_stream_range() != mctx->get_n_stream_ubatch();
++
++    return gaps == (strm_pos != nullptr) && (!gaps || strm_pos->ne[0] == (int64_t) mctx->get_n_stream_ubatch());
++}
++
+ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+     // the idxs are left unallocated when the KV cache is bypassed during training
+     if (self_k_idxs && self_k_idxs->buffer) {
+@@ -653,6 +689,8 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+     }
++
++    set_input_strm_pos(self_strm_pos, mctx);
+ }
+ 
+ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -663,6 +701,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+     bool res = true;
+ 
+     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
++
++    res &= can_reuse_strm_pos(self_strm_pos, mctx, params.cparams);
+   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+ 
+     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+@@ -674,6 +714,8 @@ void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
+     mctx->set_input_k_idxs(self_k_idxs, ubatch);
+ 
+     mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
++
++    set_input_strm_pos(self_strm_pos, mctx);
+ }
+ 
+ bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
+@@ -688,6 +730,7 @@ bool llm_graph_input_attn_k::can_reuse_impl(const llm_graph_params & params) {
+     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+ 
+     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
++    res &= can_reuse_strm_pos(self_strm_pos, mctx, params.cparams);
+ 
+     return res;
+ }
+@@ -1212,6 +1255,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
+     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+ 
++    set_input_strm_pos(inp_attn->self_strm_pos, mctx->get_attn());
++
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+     if (inp_rs->s_copy && inp_rs->s_copy->buffer) {  // not allocated when the graph reads the states in place
+@@ -1238,6 +1283,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+ 
+     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
++    res &= can_reuse_strm_pos(inp_attn->self_strm_pos, mctx->get_attn(), params.cparams);
+ 
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+ 
+@@ -1261,6 +1307,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+         mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+     }
+ 
++    set_input_strm_pos(inp_attn->self_strm_pos, mctx->get_attn());
++
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+     if (inp_rs->s_copy && inp_rs->s_copy->buffer) {  // not allocated when the graph reads the states in place
+@@ -1286,6 +1334,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+ 
+     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
++    res &= can_reuse_strm_pos(inp_attn->self_strm_pos, mctx->get_attn(), params.cparams);
+ 
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+ 
+@@ -1373,24 +1422,61 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
+ }
+ 
+ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+-    // set the inputs only for the active samplers in the current ubatch
+-    std::unordered_set<llama_seq_id> active_samplers;
++    // the output rows of each sequence, in ubatch order (as in llm_graph_context::build_sampling)
++    std::map<llama_seq_id, std::vector<int32_t>> seq_rows;
++    int32_t n_rows = 0;
+     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
+         if (ubatch->output[i]) {
+-            llama_seq_id seq_id = ubatch->seq_id[i][0];
+-            active_samplers.insert(seq_id);
++            seq_rows[ubatch->seq_id[i][0]].push_back(n_rows++);
+         }
+     }
+ 
+-    for (auto seq_id : active_samplers) {
+-        if (samplers.find(seq_id) == samplers.end()) {
++    const uint32_t m = n_outputs_max_per_seq;
++
++    std::vector<int32_t> rows;
++    for (const auto & g : groups) {
++        const size_t n_cols = g.seqs.size() * m;
++
++        // columns without a row read the first row and are not selected
++        rows.assign(n_cols, 0);
++        bool any_active = false;
++        bool all_active = true;
++        for (size_t s = 0; s < g.seqs.size(); ++s) {
++            const auto it = seq_rows.find(g.seqs[s]);
++            for (uint32_t i = 0; i < m; ++i) {
++                if (it != seq_rows.end() && i < it->second.size()) {
++                    rows[s*m + i] = it->second[i];
++                    any_active = true;
++                } else {
++                    all_active = false;
++                }
++            }
++        }
++
++        if (!any_active) {
++            // the chain is not computed
+             continue;
+         }
+ 
+-        auto & sampler = samplers[seq_id];
++        ggml_backend_tensor_set(g.rows, rows.data(), 0, n_cols*sizeof(int32_t));
++
++        if (!all_active) {
++            // the owners write the inputs of their active columns only; the other columns read zeros (valid indices)
++            for (auto * t : g.inputs) {
++                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
++            }
++        }
++
++        // set the inputs only for the active samplers in the current ubatch
++        for (const auto seq_id : g.seqs) {
++            if (seq_rows.find(seq_id) == seq_rows.end()) {
++                continue;
++            }
+ 
+-        if (sampler->iface->backend_set_input) {
+-            sampler->iface->backend_set_input(sampler);
++            auto * sampler = samplers.at(seq_id);
++            if (sampler->iface->backend_set_input) {
++                sampler->iface->backend_set_input(sampler);
++            }
+         }
+     }
+ }
+@@ -1609,6 +1695,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     hdmd             (params.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
++    sampled_fb       (params.sampled_fb),
+     samplers         (params.samplers),
+     cb_func          (params.cb),
+     res              (params.res),
+@@ -2694,9 +2781,19 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+ 
+     // construct the input tensors
+     {
+-        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+-        cb(inp->tokens, "inp_tokens", -1);
+-        ggml_set_input(inp->tokens);
++        if (ubatch.b_token_fb) {
++            // LLAMA_TOKEN_SAMPLED entries: the token ids are the last sampled tokens of the sequences, read on the device
++            GGML_ASSERT(sampled_fb && "LLAMA_TOKEN_SAMPLED entries need the sampled token buffer of the context");
++            inp->fb_seq = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
++            cb(inp->fb_seq, "inp_fb_seq", -1);
++            ggml_set_input(inp->fb_seq);
++            inp->tokens = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, sampled_fb, inp->fb_seq), ubatch.n_tokens);
++            cb(inp->tokens, "inp_tokens_fb", -1);
++        } else {
++            inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
++            cb(inp->tokens, "inp_tokens", -1);
++            ggml_set_input(inp->tokens);
++        }
+         res->t_inp_tokens = inp->tokens;
+ 
+         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+@@ -3139,6 +3236,56 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+     return cur;
+ }
+ 
++ggml_tensor * llm_graph_context::build_attn_mha_streams(
++        ggml_tensor * strm_pos,
++        ggml_tensor * q,
++        ggml_tensor * k,
++        ggml_tensor * v,
++        ggml_tensor * kq_b,
++        ggml_tensor * kq_mask,
++        ggml_tensor * kv_rows,
++        ggml_tensor * sinks,
++        ggml_tensor * v_mla,
++              float   kq_scale,
++                int   il) const {
++    if (!strm_pos) {
++        return build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++    }
++
++    // the K/V views cover the streams s0..s1; the streams of the range without tokens attend with zero queries and an
++    // all-keep mask (finite, discarded)
++    const int64_t n_strm  = strm_pos->ne[0];
++    const int64_t n_range = k->ne[3];
++
++    GGML_ASSERT(kv_rows == nullptr && kq_mask != nullptr && kq_mask->ne[3] == n_strm && n_range > n_strm);
++    GGML_ASSERT(q->ne[2] % n_strm == 0);
++
++    const int64_t n_tps = q->ne[2] / n_strm;
++
++    if (!ggml_is_contiguous(q)) {
++        q = ggml_cont(ctx0, q);
++    }
++    const int64_t n_q = q->ne[0]*q->ne[1]*n_tps;
++    ggml_tensor * q_range = ggml_fill_inplace(ctx0, ggml_new_tensor_2d(ctx0, q->type, n_q, n_range), 0.0f);
++    q_range = ggml_set_rows(ctx0, q_range, ggml_reshape_2d(ctx0, q, n_q, n_strm), strm_pos);
++    q = ggml_reshape_3d(ctx0, q_range, q->ne[0], q->ne[1], n_tps*n_range);
++
++    GGML_ASSERT(ggml_is_contiguous(kq_mask) && kq_mask->ne[1] == n_tps && kq_mask->ne[2] == 1);
++    const int64_t n_m = kq_mask->ne[0]*n_tps;
++    ggml_tensor * mask_range = ggml_fill_inplace(ctx0, ggml_new_tensor_2d(ctx0, kq_mask->type, n_m, n_range), 0.0f);
++    mask_range = ggml_set_rows(ctx0, mask_range, ggml_reshape_2d(ctx0, kq_mask, n_m, n_strm), strm_pos);
++    kq_mask = ggml_reshape_4d(ctx0, mask_range, kq_mask->ne[0], n_tps, 1, n_range);
++
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++
++    // [n_embd_v*n_head, n_tps*n_range] -> the rows of the ubatch streams
++    GGML_ASSERT(ggml_is_contiguous(cur) && cur->ne[1] == n_tps*n_range);
++    const int64_t n_out = cur->ne[0];
++    cur = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, cur, n_out*n_tps, n_range), strm_pos);
++
++    return ggml_reshape_2d(ctx0, cur, n_out, n_tps*n_strm);
++}
++
+ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {
+     auto inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
+ 
+@@ -3241,6 +3388,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
+ 
+         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
++
++        inp->self_strm_pos = build_input_strm_pos(ctx0, mctx_cur, cparams);
+     }
+ 
+     inp->self_k_rot = mctx_cur->get_k_rot();
+@@ -3315,7 +3464,11 @@ ggml_tensor * llm_graph_context::build_attn(
+     const auto & kq_mask = inp->self_attn_mask.raw;
+     const auto & kv_rows = inp->self_attn_mask.rows;
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++    if (!cparams.training) {
++        mctx_cur->views_handle_stream_gaps(2);
++    }
++
++    ggml_tensor * cur = build_attn_mha_streams(inp->self_strm_pos, q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, kq_scale, il);
+     cb(cur, "kqv_out", il);
+ 
+     if (inp->self_v_rot[il]) {
+@@ -3357,6 +3510,8 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
+ 
+         inp->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
++
++        inp->self_strm_pos = build_input_strm_pos(ctx0, mctx_cur, cparams);
+     }
+ 
+     return inp;
+@@ -3406,7 +3561,9 @@ ggml_tensor * llm_graph_context::build_attn(
+     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
++    mctx_cur->views_handle_stream_gaps(1);
++
++    ggml_tensor * cur = build_attn_mha_streams(inp->self_strm_pos, q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, kq_scale, il);
+     cb(cur, "kqv_out", il);
+ 
+     if (wo) {
+@@ -4298,6 +4455,7 @@ void llm_graph_context::build_sampling() const {
+     outs[0] = res->t_logits;
+ 
+     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
++    auto * inp = inp_sampling.get();
+     res->add_input(std::move(inp_sampling));
+ 
+     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
+@@ -4316,8 +4474,9 @@ void llm_graph_context::build_sampling() const {
+     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
+     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+ 
+-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
++    // the columns without a row of the ubatch work on the first row; a padding row gives them a valid input when the
++    // ubatch outputs no row at all (otherwise the padding would copy all logits for nothing)
++    ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+ 
+     for (const auto & entry : samplers) {
+         if (entry.second->iface->backend_reset) {
+@@ -4327,60 +4486,139 @@ void llm_graph_context::build_sampling() const {
+ 
+     static const std::vector<uint32_t> no_rows;
+ 
+-    // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
+-    // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
+-    for (const auto & [seq_id, sampler] : samplers) {
+-        const auto it = sampling_rows.find(seq_id);
+-        const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
++    const uint32_t m = cparams.n_outputs_max_per_seq;
++    inp->n_outputs_max_per_seq = m;
++
++    // the samplers that build the same graph form a group: one chain samples the outputs of all of them as columns,
++    // each sequence gets n_outputs_max_per_seq columns, like the reserve, so the graph keeps its topology whatever rows
++    // the ubatch outputs: a column without a row works on the first row and is not selected
++    {
++        std::map<std::string, size_t> group_of;
++        for (const auto & [seq_id, sampler] : samplers) {
++            const auto [it, added] = group_of.emplace(llama_sampler_backend_signature(sampler), inp->groups.size());
++            if (added) {
++                inp->groups.emplace_back();
++            }
++            inp->groups[it->second].seqs.push_back(seq_id);
++        }
++    }
++
++    std::vector<llama_sampler *> owners;
++
++    for (size_t ig = 0; ig < inp->groups.size(); ++ig) {
++        auto & g = inp->groups[ig];
++
++        const int64_t n_cols = (int64_t) g.seqs.size() * m;
++
++        owners.resize(n_cols);
++        for (int64_t c = 0; c < n_cols; ++c) {
++            owners[c] = samplers.at(g.seqs[c / m]);
++        }
++
++        g.rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cols);
++        ggml_format_name(g.rows, "sampling_rows_%zu", ig);
++        ggml_set_input(g.rows);
++
++        ggml_tensor * logits_g = ggml_get_rows(ctx0, logits_t, g.rows);
++        ggml_format_name(logits_g, "sampling_logits_%zu", ig);
++
++        struct llama_sampler_data data = {
++            /*.logits       =*/ logits_g,
++            /*.probs        =*/ nullptr,
++            /*.sampled      =*/ nullptr,
++            /*.candidates   =*/ nullptr,
++            /*.owners       =*/ owners.data(),
++        };
++
++        llama_sampler * sampler = owners[0];
++        assert(sampler->iface->backend_apply);
++        sampler->iface->backend_apply(sampler, ctx0, gf, &data);
++
++        // the inputs created by the chain
++        for (ggml_tensor * t = ggml_get_next_tensor(ctx0, logits_g); t != nullptr; t = ggml_get_next_tensor(ctx0, t)) {
++            if (t->flags & GGML_TENSOR_FLAG_INPUT) {
++                g.inputs.push_back(t);
++            }
++        }
++
++        bool active_group = false;
++        for (const auto seq_id : g.seqs) {
++            active_group = active_group || sampling_rows.count(seq_id) > 0;
++        }
++
++        // [n, n_cols]
++        auto cols = [&](ggml_tensor * t) -> ggml_tensor * {
++            if (t == nullptr) {
++                return nullptr;
++            }
++            GGML_ASSERT(ggml_is_contiguous(t) && ggml_nelements(t) % n_cols == 0);
++            if (ggml_n_dims(t) > 2 || t->ne[1] != n_cols) {
++                t = ggml_reshape_2d(ctx0, t, ggml_nelements(t) / n_cols, n_cols);
++            }
++            if (active_group) {
++                // the host reads the columns through views: the tensor that owns the memory is an output
++                ggml_set_output(t->view_src ? t->view_src : t);
++            }
++            return t;
++        };
++
++        ggml_tensor * sampled    = cols(data.sampled);
++        ggml_tensor * probs      = cols(data.probs);
++        ggml_tensor * logits     = cols(data.logits);
++        ggml_tensor * candidates = cols(data.candidates);
++
++        for (int64_t c = 0; c < n_cols; ++c) {
++            const llama_seq_id seq_id = g.seqs[c / m];
++            const uint32_t     i      = c % m;
++
++            const auto it = sampling_rows.find(seq_id);
++            const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+ 
+-        for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+             const bool     active = i < rows.size();
+             const uint32_t row    = active ? rows[i] : 0;
+             const int      i_out  = active ? 1       : 0;
+ 
+-            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+-            ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
+-
+-            struct llama_sampler_data data = {
+-                /*.logits       =*/ logits_seq,
+-                /*.probs        =*/ nullptr,
+-                /*.sampled      =*/ nullptr,
+-                /*.candidates   =*/ nullptr,
++            auto col = [&](ggml_tensor * t, const char * name) {
++                ggml_tensor * v = ggml_view_1d(ctx0, t, t->ne[0], c*t->nb[1]);
++                ggml_format_name(v, "%s_%d_%u", name, seq_id, i);
++                outs[1] = v;
++                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
++                return v;
+             };
+ 
+-            assert(sampler->iface->backend_apply);
+-            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+-
+-            if (data.sampled != nullptr) {
++            if (sampled != nullptr) {
++                ggml_tensor * v = col(sampled, "sampled");
+                 if (active) {
+-                    res->t_sampled[row] = data.sampled;
++                    res->t_sampled[row] = v;
++                }
++
++                if (sampled_fb != nullptr) {
++                    // keep the sampled token on the device as a possible input of the next decode (LLAMA_TOKEN_SAMPLED)
++                    GGML_ASSERT(seq_id >= 0 && seq_id < sampled_fb->ne[1]);
++                    outs[1] = ggml_cpy(ctx0, v, ggml_view_1d(ctx0, sampled_fb, 1, seq_id*sampled_fb->nb[1]));
++                    ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+                 }
+-                outs[1] = data.sampled;
+-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+             }
+ 
+-            if (data.probs != nullptr) {
++            if (probs != nullptr) {
++                ggml_tensor * v = col(probs, "sampled_probs");
+                 if (active) {
+-                    res->t_sampled_probs[row] = data.probs;
++                    res->t_sampled_probs[row] = v;
+                 }
+-                outs[1] = data.probs;
+-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+             }
+ 
+-            if (data.logits != nullptr) {
++            if (logits != nullptr) {
++                ggml_tensor * v = col(logits, "sampled_logits");
+                 if (active) {
+-                    res->t_sampled_logits[row] = data.logits;
++                    res->t_sampled_logits[row] = v;
+                 }
+-                outs[1] = data.logits;
+-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+             }
+ 
+-            if (data.candidates != nullptr) {
++            if (candidates != nullptr) {
++                ggml_tensor * v = col(candidates, "candidates");
+                 if (active) {
+-                    res->t_candidates[row] = data.candidates;
++                    res->t_candidates[row] = v;
+                 }
+-                outs[1] = data.candidates;
+-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+             }
+         }
+     }
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index cf6fa5c..7c0fc9e 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -148,6 +148,7 @@ public:
+     ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
+     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
+     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
++    ggml_tensor * fb_seq       = nullptr; // I32 [n_batch], LLAMA_TOKEN_SAMPLED path: rows of the sampled token buffer
+ 
+     float scale_tok = 1.0f;
+ 
+@@ -388,6 +389,10 @@ public:
+     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+ 
++    // I32 [n_stream_ubatch]: position of each stream of the ubatch in the covering range s0..s1 of the K/V views;
++    // only when the streams have gaps (then the attention runs on the range, see llm_graph_context::build_attn)
++    ggml_tensor * self_strm_pos = nullptr;
++
+     llm_attn_mask self_attn_mask;
+ 
+     // note: assumes v_rot^2 == I
+@@ -428,6 +433,9 @@ public:
+ 
+     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+ 
++    // see llm_graph_input_attn_kv::self_strm_pos
++    ggml_tensor * self_strm_pos = nullptr;
++
+     llm_attn_mask self_attn_mask;
+ 
+     const llama_hparams hparams;
+@@ -775,6 +783,18 @@ public:
+     bool can_reuse(const llm_graph_params & params) override;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
++
++    // the samplers with the same graph (llama_sampler_backend_signature) sample their outputs as the columns of one
++    // chain; column c belongs to seqs[c / n_outputs_max_per_seq]
++    struct group {
++        std::vector<llama_seq_id>  seqs;
++        ggml_tensor *              rows = nullptr; // I32 [n_cols]: the output row of the ubatch sampled by each column
++        std::vector<ggml_tensor *> inputs;         // the inputs of the chain, written by the owners of the columns
++    };
++
++    std::vector<group> groups;
++
++    uint32_t n_outputs_max_per_seq = 1;
+ };
+ 
+ //
+@@ -818,6 +838,8 @@ struct llm_graph_params {
+     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+ 
++    ggml_tensor * sampled_fb = nullptr; // I32 [1, n_seq_max] device buffer: the last backend-sampled token of each sequence
++
+     std::map<llama_seq_id, llama_sampler *> samplers;
+ 
+     static bool samplers_equal(
+@@ -858,7 +880,8 @@ struct llm_graph_params {
+                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
+             ) &&
+             (!ubatch.embd_state == !other.ubatch.embd_state) &&
+-            (!ubatch.embd_row   == !other.ubatch.embd_row);
++            (!ubatch.embd_row   == !other.ubatch.embd_row) &&
++            ubatch.b_token_fb   == other.ubatch.b_token_fb;
+ 
+         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
+         //   the reason is because the set of attention streams would be different for different sequences
+@@ -912,6 +935,7 @@ struct llm_graph_params {
+             cparams.causal_attn             == other.cparams.causal_attn             &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
++            sampled_fb    == other.sampled_fb    &&
+             arch  == other.arch  &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+@@ -1082,6 +1106,8 @@ struct llm_graph_context {
+     ggml_tensor * layer_inp_dev;
+     ggml_tensor * layer_inp_src;
+ 
++    ggml_tensor * sampled_fb;
++
+     std::map<llama_seq_id, llama_sampler *> samplers;
+ 
+     const llm_graph_cb & cb_func;
+@@ -1453,6 +1479,21 @@ struct llm_graph_context {
+     // hybrid
+     //
+ 
++    // attention on K/V views of the cache: with strm_pos (the streams of the ubatch have gaps), the queries and mask rows
++    // are placed at the positions of their streams in the covering range of the views and the outputs gathered back
++    ggml_tensor * build_attn_mha_streams(
++            ggml_tensor * strm_pos,
++            ggml_tensor * q,
++            ggml_tensor * k,
++            ggml_tensor * v,
++            ggml_tensor * kq_b,
++            ggml_tensor * kq_mask,
++            ggml_tensor * kv_rows,
++            ggml_tensor * sinks,
++            ggml_tensor * v_mla,
++                  float   kq_scale,
++                    int   il) const;
++
+     llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
+     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 06e218b..1a69cb1 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -758,7 +758,8 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+ 
+         std::vector<llama_ubatch> ubatches;
+         while (true) {
+-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
++            // the streams of a ubatch may have gaps when the graphs attend over the covering range (set_stream_gaps)
++            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0, !stream_gaps);
+ 
+             if (ubatch.n_tokens == 0) {
+                 break;
+@@ -3043,14 +3044,22 @@ ggml_type llama_kv_cache_context::type_v() const {
+     return kv->type_v();
+ }
+ 
++// the views cover the streams s0..s1 of the ubatch; with gaps the consumer must place the ubatch streams in the range,
++// so the views are counted and the cache allows gaps only if every view went to such a consumer
+ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
++    ++n_views;
+     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+ }
+ 
+ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
++    ++n_views;
+     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+ }
+ 
++bool llama_kv_cache_context::attn_handles_stream_gaps() const {
++    return n_views > 0 && n_views == n_views_gaps;
++}
++
+ ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
+     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
+ }
+@@ -3079,6 +3088,27 @@ void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
+     kv->set_input_k_shift(dst);
+ }
+ 
++uint32_t llama_kv_cache_context::get_n_stream_range() const {
++    const auto & sinfo = sinfos[i_cur];
++    return sinfo.s1 - sinfo.s0 + 1;
++}
++
++uint32_t llama_kv_cache_context::get_n_stream_ubatch() const {
++    return sinfos[i_cur].n_stream();
++}
++
++void llama_kv_cache_context::set_input_stream_pos(ggml_tensor * dst) const {
++    const auto & sinfo = sinfos[i_cur];
++
++    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_nelements(dst) == (int64_t) sinfo.n_stream());
++    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
++
++    int32_t * data = (int32_t *) dst->data;
++    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
++        data[s] = sinfo.strm[s] - sinfo.s0;
++    }
++}
++
+ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+     kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 9ed36c5..69305ea 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -256,10 +256,16 @@ public:
+     // note: used by n-gram input embeddings
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
++    void set_stream_gaps(bool allow) override { stream_gaps = allow; }
++    bool get_stream_gaps() const { return stream_gaps; }
++
+ private:
+     const llama_model & model;
+     const llama_hparams & hparams;
+ 
++    // ubatches may have streams with gaps: the graphs attend over the covering range
++    bool stream_gaps = false;
++
+     struct kv_layer {
+         // layer index in the model
+         // note: can be different from the layer index in the KV cache
+@@ -403,6 +409,11 @@ public:
+     bool apply() override;
+ 
+     llama_memory_status  get_status() const override;
++
++    bool attn_handles_stream_gaps() const override;
++
++    // called by an attention that consumes the K/V views of the range s0..s1 with gaps (see get_k)
++    void views_handle_stream_gaps(int32_t n_views) const { n_views_gaps += n_views; }
+     const llama_ubatch & get_ubatch() const override;
+ 
+     //
+@@ -437,6 +448,13 @@ public:
+     std::vector<ggml_tensor *> get_k_rot() const;
+     std::vector<ggml_tensor *> get_v_rot() const;
+ 
++    // the streams of the current ubatch and the range s0..s1 that covers them (they differ when the streams have gaps)
++    uint32_t get_n_stream_range()  const;
++    uint32_t get_n_stream_ubatch() const;
++
++    // I32 [n_stream_ubatch]: the position of each stream of the ubatch in the covering range
++    void set_input_stream_pos(ggml_tensor * dst) const;
++
+     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+@@ -450,6 +468,10 @@ public:
+ private:
+     llama_memory_status status;
+ 
++    // K/V views taken by the graphs, and those consumed by an attention that handles stream gaps
++    mutable int32_t n_views      = 0;
++    mutable int32_t n_views_gaps = 0;
++
+     llama_kv_cache * kv;
+     llama_context * lctx;
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index 7d3b279..8634d56 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -87,7 +87,8 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+                 //   so that the rollback snapshots remain valid
+                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                // the streams of a ubatch may have gaps when the graphs attend over the covering range (set_stream_gaps)
++                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, !mem_attn->get_stream_gaps());
+             }
+ 
+             if (ubatch.n_tokens == 0) {
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 2b4d126..c0cb831 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -83,6 +83,8 @@ public:
+     llama_kv_cache * get_mem_attn() const;
+     llama_memory_recurrent * get_mem_recr() const;
+ 
++    void set_stream_gaps(bool allow) override { mem_attn->set_stream_gaps(allow); }
++
+ private:
+     const llama_hparams & hparams;
+ 
+@@ -118,6 +120,8 @@ public:
+     bool apply() override;
+ 
+     llama_memory_status  get_status() const override;
++
++    bool attn_handles_stream_gaps() const override { return ctx_attn->attn_handles_stream_gaps(); }
+     const llama_ubatch & get_ubatch() const override;
+ 
+     //
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..8c3f2a4 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -95,6 +95,10 @@ struct llama_memory_context_i {
+ 
+     // get the status of the memory context - used for error handling and checking if any updates would be applied
+     virtual llama_memory_status get_status() const = 0;
++
++    // true if every K/V view the graphs built with this context took from the cache was consumed by an attention that
++    // handles ubatch streams with gaps (see llama_kv_cache_context::get_k and llm_graph_context::build_attn_mha_streams)
++    virtual bool attn_handles_stream_gaps() const { return false; }
+ };
+ 
+ using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
+@@ -113,6 +117,9 @@ struct llama_memory_i {
+ 
+     virtual ~llama_memory_i() = default;
+ 
++    // allow ubatches whose streams have gaps (set from the graphs, see llama_memory_context_i::attn_handles_stream_gaps)
++    virtual void set_stream_gaps(bool allow) { (void) allow; }
++
+     // split the input batch into a set of ubatches and verify that they can fit into the cache
+     // return a context object containing the ubatches and memory state required to process them
+     // check the llama_memory_context_i::get_status() for the result
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 3c4e598..6dfc975 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3953,6 +3953,54 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int
+     return model->devices[i].dev;
+ }
+ 
++int32_t llama_model_set_mtp_draft_vocab(struct llama_model * model, const llama_token * ids, int32_t n) {
++    model->mtp_head_sub = nullptr;
++    model->mtp_head_ids = nullptr;
++    model->mtp_head_buf.reset();
++    model->mtp_head_ctx.reset();
++    if (n <= 0) {
++        return 0;
++    }
++    const ggml_tensor * head = model->output;
++    if (head == nullptr || head->buffer == nullptr || ggml_n_dims(head) != 2) {
++        LLAMA_LOG_ERROR("%s: the model has no 2D output matrix\n", __func__);
++        return -1;
++    }
++    const int32_t n_vocab = (int32_t) head->ne[1];
++    for (int32_t i = 0; i < n; ++i) {
++        if (ids[i] < 0 || ids[i] >= n_vocab) {
++            LLAMA_LOG_ERROR("%s: token id %d out of range\n", __func__, ids[i]);
++            return -1;
++        }
++    }
++    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * sub = ggml_new_tensor_2d(ctx, head->type, head->ne[0], n);
++    ggml_tensor * tid = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
++    ggml_set_name(sub, "mtp_head_sub");
++    ggml_set_name(tid, "mtp_head_ids");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_buffer_get_type(head->buffer));
++    if (buf == nullptr) {
++        ggml_free(ctx);
++        LLAMA_LOG_ERROR("%s: failed to allocate the draft head\n", __func__);
++        return -1;
++    }
++    // gather the rows on the host (one read of the output matrix)
++    std::vector<uint8_t> all(ggml_nbytes(head)), rows((size_t) n*head->nb[1]);
++    ggml_backend_tensor_get(head, all.data(), 0, all.size());
++    for (int32_t i = 0; i < n; ++i) {
++        memcpy(rows.data() + (size_t) i*head->nb[1], all.data() + (size_t) ids[i]*head->nb[1], head->nb[1]);
++    }
++    ggml_backend_tensor_set(sub, rows.data(), 0, rows.size());
++    ggml_backend_tensor_set(tid, ids, 0, (size_t) n*sizeof(int32_t));
++    model->mtp_head_ctx.reset(ctx, ggml_free);
++    model->mtp_head_buf.reset(buf, ggml_backend_buffer_free);
++    model->mtp_head_sub = sub;
++    model->mtp_head_ids = tid;
++    LLAMA_LOG_INFO("%s: MTP draft head over %d of %d tokens (%.1f MiB)\n", __func__, n, n_vocab, ggml_nbytes(sub)/1024.0/1024.0);
++    return 0;
++}
++
+ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
+     model->attn_rot = value;
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 45d2b86..b51e874 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -757,6 +757,12 @@ struct llama_model {
+ 
+     llama_hadamard hdmd;
+ 
++    // see llama_model_set_mtp_draft_vocab: rows of `output` for the draft vocabulary and their token ids
++    struct ggml_tensor * mtp_head_sub = nullptr;
++    struct ggml_tensor * mtp_head_ids = nullptr;
++    std::shared_ptr<ggml_context>          mtp_head_ctx;
++    std::shared_ptr<ggml_backend_buffer>   mtp_head_buf;
++
+     // see llama_model_set_attn_rot
+     bool attn_rot = true;
+ 
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index 9004efa..df6bca2 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -443,11 +443,6 @@ static const char * llama_sampler_empty_name(const struct llama_sampler * smpl)
+     return ctx->name;
+ }
+ 
+-static void llama_sampler_empty_accept(struct llama_sampler * smpl, llama_token token) {
+-    GGML_UNUSED(smpl);
+-    GGML_UNUSED(token);
+-}
+-
+ static void llama_sampler_empty_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+     GGML_UNUSED(smpl);
+     GGML_UNUSED(cur_p);
+@@ -505,7 +500,7 @@ static void llama_sampler_empty_backend_set_input(struct llama_sampler * smpl) {
+ 
+ static struct llama_sampler_i llama_sampler_empty_i = {
+     /* .name              = */ llama_sampler_empty_name,
+-    /* .accept            = */ llama_sampler_empty_accept,
++    /* .accept            = */ nullptr, // an empty sampler keeps no state of the accepted tokens
+     /* .apply             = */ llama_sampler_empty_apply,
+     /* .reset             = */ llama_sampler_empty_reset,
+     /* .clone             = */ llama_sampler_empty_clone,
+@@ -576,16 +571,45 @@ static void llama_sampler_backend_copy_state(const struct llama_sampler * src, s
+     ((T *) dst->ctx)->copy_state(*(const T *) src->ctx);
+ }
+ 
++// number of sampled outputs (columns) of the sampling data
++static int64_t llama_sampler_data_n_cols(const llama_sampler_data * data) {
++    return data->logits->ne[1];
++}
++
++// the state of the sampler that owns column c (see llama_sampler_data::owners)
++template<typename T>
++static T * llama_sampler_data_owner(llama_sampler * smpl, const llama_sampler_data * data, int64_t c) {
++    return (T *) (data->owners ? data->owners[c] : smpl)->ctx;
++}
++
++// per column c: the entries idx[:, c] of a[:, c]; a [n, n_cols], idx I32 [m, n_cols] -> [m, n_cols]
++static ggml_tensor * llama_sampler_gather(ggml_context * ctx, ggml_tensor * a, ggml_tensor * idx) {
++    const int64_t n_cols = a->ne[1];
++    GGML_ASSERT(idx->ne[1] == n_cols);
++    ggml_tensor * rows = ggml_get_rows(ctx, ggml_reshape_3d(ctx, a, 1, a->ne[0], n_cols), idx);
++    return ggml_reshape_2d(ctx, rows, idx->ne[0], n_cols);
++}
++
++// per column c: a[idx[:, c], c] = b[:, c]; a [n, n_cols], b [m, n_cols], idx I32 [m, n_cols] -> view of a
++static ggml_tensor * llama_sampler_scatter(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, ggml_tensor * idx) {
++    const int64_t n_cols = a->ne[1];
++    GGML_ASSERT(b->ne[1] == n_cols && idx->ne[1] == n_cols && b->ne[0] == idx->ne[0]);
++    ggml_tensor * rows = ggml_set_rows(ctx, ggml_reshape_3d(ctx, a, 1, a->ne[0], n_cols), ggml_reshape_3d(ctx, b, 1, b->ne[0], n_cols), idx);
++    return ggml_reshape_2d(ctx, rows, a->ne[0], n_cols);
++}
++
+ struct llama_sampler_backend_probe {
+     ggml_context_ptr ctx;
+     ggml_cgraph * gf;
+ };
+ 
++// the probe samples two columns, so the multi-column forms of the operations are checked too
+ static llama_sampler_backend_probe llama_sampler_backend_probe_graph(
+         llama_sampler * sampler,
+         int64_t         n_candidates,
+         uint32_t        max_nodes,
+-        bool            with_candidates) {
++        bool            with_candidates,
++        int64_t         n_cols = 2) {
+     ggml_init_params params = {
+         /*.mem_size   =*/ max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false),
+         /*.mem_buffer =*/ nullptr,
+@@ -601,10 +625,11 @@ static llama_sampler_backend_probe llama_sampler_backend_probe_graph(
+     auto * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+ 
+     llama_sampler_data data = {
+-        /*.logits       =*/ ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_candidates),
++        /*.logits       =*/ ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_candidates, n_cols),
+         /*.probs        =*/ nullptr,
+         /*.sampled      =*/ nullptr,
+-        /*.candidates   =*/ with_candidates ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_candidates) : nullptr,
++        /*.candidates   =*/ with_candidates ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_candidates, n_cols) : nullptr,
++        /*.owners       =*/ nullptr,
+     };
+ 
+     if (sampler->iface->backend_reset) {
+@@ -635,6 +660,40 @@ static uint32_t llama_sampler_backend_probe_n_nodes(const llama_sampler_backend_
+     return std::max<uint32_t>(ggml_graph_n_nodes(probe.gf), n_tensors);
+ }
+ 
++// every tensor of the probe with its operation, type, shape, operation parameters, input flag, view and sources;
++// tensor names and input data are not part of it
++static std::string llama_sampler_backend_probe_signature(const llama_sampler_backend_probe & probe) {
++    std::unordered_map<const ggml_tensor *, int32_t> ids;
++    std::string sig;
++
++    auto put = [&sig](const void * p, size_t n) { sig.append((const char *) p, n); };
++    auto id  = [&ids](const ggml_tensor * t) -> int32_t {
++        if (t == nullptr) {
++            return -1;
++        }
++        const auto it = ids.find(t);
++        GGML_ASSERT(it != ids.end() && "sampler graph tensor from outside the probe context");
++        return it->second;
++    };
++
++    for (auto * t = ggml_get_first_tensor(probe.ctx.get()); t; t = ggml_get_next_tensor(probe.ctx.get(), t)) {
++        // registered first: an operation can name its own result as a source (e.g. ggml_cast)
++        ids.emplace(t, (int32_t) ids.size());
++
++        const int32_t hdr[4] = { (int32_t) t->op, (int32_t) t->type, (int32_t) (t->flags & GGML_TENSOR_FLAG_INPUT), id(t->view_src) };
++        put(hdr, sizeof(hdr));
++        put(t->ne, sizeof(t->ne));
++        put(&t->view_offs, sizeof(t->view_offs));
++        put(t->op_params, sizeof(t->op_params));
++        for (int i = 0; i < GGML_MAX_SRC; ++i) {
++            const int32_t src = id(t->src[i]);
++            put(&src, sizeof(src));
++        }
++    }
++
++    return sig;
++}
++
+ // check if all ggml ops used by the sampler are supported by the backend
+ static bool llama_sampler_backend_support(
+         llama_sampler              * smpl,
+@@ -766,7 +825,8 @@ static bool llama_sampler_chain_backend_init(
+     }
+ 
+     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
+-    chain->n_nodes = llama_sampler_backend_probe_n_nodes(probe);
++    chain->n_nodes   = llama_sampler_backend_probe_n_nodes(probe);
++    chain->signature = llama_sampler_backend_probe_signature(probe);
+ 
+     return res;
+ }
+@@ -798,15 +858,34 @@ static void llama_sampler_chain_backend_apply(
+ 
+     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
+ 
+-    for (auto & smpl : chain->samplers) {
+-        if (!smpl.is_backend) {
++    // the owners of the columns are chains of the same configuration: the j-th sampler of this chain applies to the
++    // columns with the j-th samplers of the owner chains
++    llama_sampler * const * owners = data->owners;
++    const int64_t n_cols = llama_sampler_data_n_cols(data);
++    std::vector<llama_sampler *> owners_j(owners ? n_cols : 0);
++
++    for (size_t j = 0; j < chain->samplers.size(); ++j) {
++        auto & entry = chain->samplers[j];
++        if (!entry.is_backend) {
+             break;
+         }
+ 
+-        if (smpl.ptr->iface->backend_apply) {
+-            smpl.ptr->iface->backend_apply(smpl.ptr, ctx, gf, data);
++        if (entry.ptr->iface->backend_apply) {
++            if (owners) {
++                for (int64_t c = 0; c < n_cols; ++c) {
++                    GGML_ASSERT(owners[c]->iface == smpl->iface);
++                    const auto * owner = (const llama_sampler_chain *) owners[c]->ctx;
++                    GGML_ASSERT(owner->samplers.size() == chain->samplers.size() && owner->samplers[j].is_backend);
++                    owners_j[c] = owner->samplers[j].ptr;
++                }
++                data->owners = owners_j.data();
++            }
++            entry.ptr->iface->backend_apply(entry.ptr, ctx, gf, data);
++            GGML_ASSERT(llama_sampler_data_n_cols(data) == n_cols);
+         }
+     }
++
++    data->owners = owners;
+ }
+ 
+ static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
+@@ -879,10 +958,21 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
+             /* .cur                  = */ {},
+             /* .t_sample_us          = */ 0,
+             /* .n_sample             = */ 0,
++            /* .signature            = */ {},
+         }
+     );
+ }
+ 
++const std::string & llama_sampler_backend_signature(const llama_sampler * sampler) {
++    GGML_ASSERT(sampler != nullptr);
++    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
++
++    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
++    GGML_ASSERT(chain->is_init);
++
++    return chain->signature;
++}
++
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
+     GGML_ASSERT(sampler != nullptr);
+     GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+@@ -1082,14 +1172,13 @@ static void llama_sampler_greedy_backend_apply(
+     GGML_UNUSED(gf);
+     GGML_UNUSED(smpl);
+ 
+-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++    const int64_t n_cols = llama_sampler_data_n_cols(data);
+ 
+-    struct ggml_tensor * curl = ggml_argmax(ctx, logits);
++    struct ggml_tensor * curl = ggml_argmax(ctx, data->logits);
+     ggml_set_name(curl, "greedy_argmax");
+ 
+     if (data->candidates != nullptr) {
+-        struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
+-        curl = ggml_get_rows(ctx, candidates, curl);
++        curl = llama_sampler_gather(ctx, data->candidates, ggml_reshape_2d(ctx, curl, 1, n_cols));
+         ggml_set_name(curl, "greedy_sampled_token");
+     }
+ 
+@@ -1136,8 +1225,12 @@ struct llama_sampler_dist : public llama_sampler_backend {
+     size_t n_backend_draws_generated;
+     size_t n_backend_draws_committed;
+ 
+-    // inputs for the current sampling graph
+-    std::vector<ggml_tensor *> inp_uniforms;
++    // inputs for the current sampling graph: the random number of each owned column, in sampling order
++    struct inp_uniform {
++        ggml_tensor * t;
++        int64_t       col;
++    };
++    std::vector<inp_uniform> inp_uniforms;
+ 
+     void copy_state(const llama_sampler_dist & src) {
+         // note: inp_uniforms and backend_transactional belong to the current sampling graph
+@@ -1287,13 +1380,17 @@ static void llama_sampler_dist_backend_apply(
+ 
+     auto * sctx = (llama_sampler_dist *) smpl->ctx;
+ 
+-    ggml_tensor * inp_uniform = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++    const int64_t n_cols = llama_sampler_data_n_cols(data);
++
++    // one random number per column, drawn by the owner of the column
++    ggml_tensor * inp_uniform = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_cols);
+     ggml_format_name(inp_uniform, "uniform_%zu", sctx->inp_uniforms.size());
+     ggml_set_input(inp_uniform);
+-    sctx->inp_uniforms.push_back(inp_uniform);
++    for (int64_t c = 0; c < n_cols; ++c) {
++        llama_sampler_data_owner<llama_sampler_dist>(smpl, data, c)->inp_uniforms.push_back({ inp_uniform, c });
++    }
+ 
+-    // flatten
+-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++    struct ggml_tensor * logits = data->logits;
+ 
+     struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
+     ggml_set_name(probs, "dist_probs");
+@@ -1318,7 +1415,7 @@ static void llama_sampler_dist_backend_apply(
+ 
+     // Taking the sum of the mask gives us the sum of elements after the threshold
+     // we are interested in.
+-    struct ggml_tensor * idxf = ggml_sum(ctx, mask);
++    struct ggml_tensor * idxf = ggml_sum_rows(ctx, mask);
+     ggml_set_name(idxf, "dist_index_f32");
+ 
+     // Clamp to prevent out-of-bounds access when computing the index.
+@@ -1332,9 +1429,7 @@ static void llama_sampler_dist_backend_apply(
+     // Map back to original vocab ids if a candidates tensor is available.
+     struct ggml_tensor * sampled_token = idx;
+     if (data->candidates != nullptr) {
+-        struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
+-
+-        sampled_token = ggml_get_rows(ctx, candidates, idx);
++        sampled_token = llama_sampler_gather(ctx, data->candidates, idx);
+         ggml_set_name(sampled_token, "dist_sampled_token");
+     }
+ 
+@@ -1356,11 +1451,11 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
+ 
+     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
+ 
+-    for (auto * inp_uniform : sctx->inp_uniforms) {
+-        GGML_ASSERT(inp_uniform != nullptr);
++    for (const auto & inp : sctx->inp_uniforms) {
++        GGML_ASSERT(inp.t != nullptr);
+ 
+         const float rnd = dist(rng);
+-        ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
++        ggml_backend_tensor_set(inp.t, &rnd, inp.col * sizeof(float), sizeof(float));
+ 
+         if (sctx->backend_transactional) {
+             ++sctx->n_backend_draws_generated;
+@@ -1488,21 +1583,19 @@ static void llama_sampler_top_k_backend_apply(
+         struct llama_sampler_data * data) {
+     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
+ 
+-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++    struct ggml_tensor * logits = data->logits;
+ 
+     struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
+     ggml_set_name(top_k, "top_k");
+ 
+     if (data->candidates) {
+-        struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, data->candidates->ne[0]);
+-        data->candidates = ggml_get_rows(ctx, candidates_rows, top_k);
++        data->candidates = llama_sampler_gather(ctx, data->candidates, top_k);
+         ggml_set_name(data->candidates, "top_k_candidates");
+     } else {
+         data->candidates = top_k;
+     }
+ 
+-    struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
+-    data->logits = ggml_get_rows(ctx, logits_rows, top_k);
++    data->logits = llama_sampler_gather(ctx, logits, top_k);
+     ggml_set_name(data->logits, "top_k_rows");
+ 
+     GGML_UNUSED(gf);
+@@ -1638,31 +1731,22 @@ static void llama_sampler_top_p_backend_apply(
+         struct llama_sampler_data * data) {
+     auto * sctx = (llama_sampler_top_p *) smpl->ctx;
+ 
+-    // flatten
+-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+-
+-    auto ggml_sort = [ctx](struct ggml_tensor * a, struct ggml_tensor * b) {
+-        GGML_ASSERT(ggml_nrows(a) == 1);
+-        struct ggml_tensor * a_reshaped = ggml_reshape_2d(ctx, a, 1, a->ne[0]);
+-        struct ggml_tensor * a_sorted   = ggml_get_rows(ctx, a_reshaped, b);
+-        return a_sorted;
+-    };
++    struct ggml_tensor * logits = data->logits;
+ 
+     // Get the sorted logits in descending order.
+     struct ggml_tensor * sorted_idx = ggml_argsort(ctx, logits, GGML_SORT_ORDER_DESC);
+     ggml_set_name(sorted_idx, "top_p_sorted_idx");
+ 
+-    // Do the sorting via reshape + get_rows
+-    struct ggml_tensor * sorted_logits = ggml_sort(logits, sorted_idx);
++    // Do the sorting via get_rows
++    struct ggml_tensor * sorted_logits = llama_sampler_gather(ctx, logits, sorted_idx);
+     ggml_set_name(sorted_logits, "top_p_sorted_logits");
+ 
+-    sorted_logits = ggml_reshape_1d(ctx, sorted_logits, ggml_nelements(sorted_logits));
+     struct ggml_tensor * softmax = ggml_soft_max(ctx, sorted_logits);
+     ggml_set_name(softmax, "top_p_softmax");
+ 
+     // If candidates are provided, sort them as well. Otherwise, set sorted indices as candidates.
+     if (data->candidates) {
+-        data->candidates = ggml_sort(data->candidates, sorted_idx);
++        data->candidates = llama_sampler_gather(ctx, data->candidates, sorted_idx);
+     } else {
+         data->candidates = sorted_idx;
+     }
+@@ -1681,7 +1765,7 @@ static void llama_sampler_top_p_backend_apply(
+ 
+     // Taking the sum of the mask gives us the sum of elements after the threshold
+     // we are interested in.
+-    struct ggml_tensor * idxf = ggml_sum(ctx, mask);
++    struct ggml_tensor * idxf = ggml_sum_rows(ctx, mask);
+     ggml_set_name(idxf, "top_p_index_f32");
+ 
+     // prevent out-of-bounds access
+@@ -1692,10 +1776,7 @@ static void llama_sampler_top_p_backend_apply(
+     ggml_set_name(ones, "top_p_ones");
+ 
+     // Make top-p inclusive (i.e. return all values such that cum_sum/cdf >= p)
+-    struct ggml_tensor * mask_reshaped = ggml_reshape_2d(ctx, mask, 1, mask->ne[0]);
+-
+-    mask_reshaped = ggml_set_rows(ctx, mask_reshaped, ones, ggml_cast(ctx, idxf, GGML_TYPE_I32));
+-    mask = ggml_reshape_1d(ctx, mask_reshaped, mask->ne[0]);
++    mask = llama_sampler_scatter(ctx, mask, ones, ggml_cast(ctx, idxf, GGML_TYPE_I32));
+ 
+     // Apply -INFINITY bias for masked-out tokens
+     // log(1) = 0 (keep), log(0) = -INF (discard)
+@@ -1837,15 +1918,12 @@ static void llama_sampler_min_p_backend_apply(
+         struct llama_sampler_data * data) {
+     auto * sctx = (llama_sampler_min_p *) smpl->ctx;
+ 
+-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++    struct ggml_tensor * logits = data->logits;
+ 
+     struct ggml_tensor * max_idx = ggml_argmax(ctx, logits);
+     ggml_set_name(max_idx, "max_idx");
+ 
+-    struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
+-    ggml_set_name(logits_rows, "logits_rows");
+-
+-    struct ggml_tensor * max_logit = ggml_get_rows(ctx, logits_rows, max_idx);
++    struct ggml_tensor * max_logit = llama_sampler_gather(ctx, logits, ggml_reshape_2d(ctx, max_idx, 1, max_idx->ne[0]));
+     ggml_set_name(max_logit, "max_logit");
+ 
+     // Calculate the threshold value.
+@@ -2046,21 +2124,20 @@ static void llama_sampler_backend_temp_sampling(
+         struct llama_sampler_data * data,
+         float                       temp) {
+     if (temp <= 0.0f) {
+-        struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++        struct ggml_tensor * logits = data->logits;
+ 
+         // Find the most probable token index.
+         struct ggml_tensor * max_idx = ggml_argmax(ctx, logits);
+         ggml_set_name(max_idx, "temp_max_idx");
++        max_idx = ggml_reshape_2d(ctx, max_idx, 1, max_idx->ne[0]);
+ 
+         if (data->candidates) {
+-            struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
+-            data->candidates = ggml_get_rows(ctx, candidates_rows, max_idx);
++            data->candidates = llama_sampler_gather(ctx, data->candidates, max_idx);
+         } else {
+             data->candidates = max_idx;
+         }
+ 
+-        struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
+-        data->logits = ggml_get_rows(ctx, logits_rows, max_idx);
++        data->logits = llama_sampler_gather(ctx, logits, max_idx);
+ 
+         return;
+     }
+@@ -2244,7 +2321,7 @@ static void llama_sampler_temp_ext_backend_apply(
+         return;
+     }
+ 
+-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++    struct ggml_tensor * logits = data->logits;
+ 
+     // Calculate min_temp, max_temp, and max_entropy.
+     const float min_temp    = std::max(0.0f, sctx->temp - sctx->delta);
+@@ -2262,7 +2339,7 @@ static void llama_sampler_temp_ext_backend_apply(
+     // Calculate the entropy, entropy = -Σ(p * log(p)).
+     struct ggml_tensor * log_probs   = ggml_log(ctx, probs_clamped);
+     struct ggml_tensor * p_log_p     = ggml_mul(ctx, probs_clamped, log_probs);
+-    struct ggml_tensor * sum_p_log_p = ggml_sum(ctx, p_log_p);
++    struct ggml_tensor * sum_p_log_p = ggml_sum_rows(ctx, p_log_p);
+     struct ggml_tensor * entropy     = ggml_scale(ctx, sum_p_log_p, -1.0f);
+     ggml_set_name(log_probs,   "temp_ext_log_probs");
+     ggml_set_name(p_log_p,     "temp_ext_p_log_p");
+@@ -2872,13 +2949,13 @@ struct llama_sampler_penalties : public llama_sampler_backend {
+     // a frequency map to count token occurrences
+     std::unordered_map<llama_token, int> token_count;
+ 
+-    // backend graph inputs
++    // backend graph inputs [n_max, n_cols] and the owned columns
+     ggml_tensor * inp_token_ids = nullptr;
+     ggml_tensor * inp_counts    = nullptr;
++    std::vector<int64_t> inp_cols;
+ 
+     // backend helpers
+     int32_t n_max   = 0;
+-    bool has_candidates = false;
+ 
+     std::vector<int32_t> host_token_ids;
+     std::vector<int32_t> host_counts;
+@@ -3049,43 +3126,45 @@ static void llama_sampler_penalties_backend_apply(
+ 
+     GGML_ASSERT(sctx->n_vocab > 0);
+ 
+-    sctx->has_candidates = data->candidates != nullptr;
+-    sctx->n_max   = std::min(sctx->penalty_last_n, sctx->n_vocab);
+-
+-    sctx->inp_token_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sctx->n_max);
+-    ggml_set_name(sctx->inp_token_ids, "penalties_token_ids");
+-    ggml_set_input(sctx->inp_token_ids);
+-
+-    sctx->inp_counts = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sctx->n_max);
+-    ggml_set_name(sctx->inp_counts, "penalties_counts");
+-    ggml_set_input(sctx->inp_counts);
+-
+-    if ((int32_t) sctx->host_token_ids.size() != sctx->n_max) {
+-        sctx->host_token_ids.assign(sctx->n_max, 0);
+-        sctx->host_counts.assign(sctx->n_max, 0);
++    const bool    has_candidates = data->candidates != nullptr;
++    const int32_t n_max          = std::min(sctx->penalty_last_n, sctx->n_vocab);
++    const int64_t n_cols         = llama_sampler_data_n_cols(data);
++
++    // the recent tokens and their counts of each column, written by the owner of the column
++    ggml_tensor * inp_token_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_max, n_cols);
++    ggml_set_name(inp_token_ids, "penalties_token_ids");
++    ggml_set_input(inp_token_ids);
++
++    ggml_tensor * inp_counts = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_max, n_cols);
++    ggml_set_name(inp_counts, "penalties_counts");
++    ggml_set_input(inp_counts);
++
++    for (int64_t c = 0; c < n_cols; ++c) {
++        auto * owner = llama_sampler_data_owner<llama_sampler_penalties>(smpl, data, c);
++        GGML_ASSERT(owner->inp_token_ids == nullptr || owner->inp_token_ids == inp_token_ids);
++        owner->inp_token_ids = inp_token_ids;
++        owner->inp_counts    = inp_counts;
++        owner->inp_cols.push_back(c);
++        owner->n_max         = n_max;
++        if ((int32_t) owner->host_token_ids.size() != n_max) {
++            owner->host_token_ids.assign(n_max, 0);
++            owner->host_counts.assign(n_max, 0);
++        }
+     }
+ 
+-    // flatten
+-    ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
++    ggml_tensor * logits = data->logits;
+     ggml_tensor * gathered = logits;
+-    ggml_tensor * counts_f32 = ggml_cast(ctx, sctx->inp_counts, GGML_TYPE_F32);
++    ggml_tensor * counts_f32 = ggml_cast(ctx, inp_counts, GGML_TYPE_F32);
+ 
+-    if (sctx->has_candidates) {
+-        ggml_tensor * candidates = ggml_reshape_1d(
+-                ctx, data->candidates, ggml_nelements(data->candidates));
+-        const int64_t n_candidates = candidates->ne[0];
+-        GGML_ASSERT(n_candidates == ggml_nelements(logits));
++    if (has_candidates) {
++        GGML_ASSERT(data->candidates->ne[0] == logits->ne[0]);
+ 
+         ggml_tensor * counts_rows = ggml_fill(
+-                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, sctx->n_vocab), 0.0f);
+-        ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, counts_f32, 1, sctx->n_max);
+-        counts_rows = ggml_set_rows(ctx, counts_rows, scatter_rows, sctx->inp_token_ids);
+-        counts_f32 = ggml_get_rows(ctx, counts_rows, candidates);
+-        counts_f32 = ggml_reshape_1d(ctx, counts_f32, n_candidates);
++                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sctx->n_vocab, n_cols), 0.0f);
++        counts_rows = llama_sampler_scatter(ctx, counts_rows, counts_f32, inp_token_ids);
++        counts_f32 = llama_sampler_gather(ctx, counts_rows, data->candidates);
+     } else {
+-        ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
+-        gathered = ggml_get_rows(ctx, logits_rows, sctx->inp_token_ids);
+-        gathered = ggml_reshape_1d(ctx, gathered, sctx->n_max);
++        gathered = llama_sampler_gather(ctx, logits, inp_token_ids);
+     }
+ 
+     ggml_tensor * active_mask = ggml_step(ctx, counts_f32);
+@@ -3117,13 +3196,10 @@ static void llama_sampler_penalties_backend_apply(
+         penalized = ggml_sub(ctx, penalized, penalty_present);
+     }
+ 
+-    if (sctx->has_candidates) {
++    if (has_candidates) {
+         data->logits = penalized;
+     } else {
+-        ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
+-        ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, penalized, 1, sctx->n_max);
+-        logits_rows = ggml_set_rows(ctx, logits_rows, scatter_rows, sctx->inp_token_ids);
+-        data->logits = ggml_reshape_1d(ctx, logits_rows, ggml_nelements(logits));
++        data->logits = llama_sampler_scatter(ctx, logits, penalized, inp_token_ids);
+     }
+ }
+ 
+@@ -3182,14 +3258,18 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
+         sctx->host_counts   [i] = 0;
+     }
+ 
+-    ggml_backend_tensor_set(sctx->inp_token_ids, sctx->host_token_ids.data(), 0, sctx->n_max * sizeof(int32_t));
+-    ggml_backend_tensor_set(sctx->inp_counts,    sctx->host_counts.data(),    0, sctx->n_max * sizeof(int32_t));
++    for (const int64_t c : sctx->inp_cols) {
++        const size_t offs = c * sctx->n_max * sizeof(int32_t);
++        ggml_backend_tensor_set(sctx->inp_token_ids, sctx->host_token_ids.data(), offs, sctx->n_max * sizeof(int32_t));
++        ggml_backend_tensor_set(sctx->inp_counts,    sctx->host_counts.data(),    offs, sctx->n_max * sizeof(int32_t));
++    }
+ }
+ 
+ static void llama_sampler_penalties_backend_reset(struct llama_sampler * smpl) {
+     auto * sctx = (llama_sampler_penalties *) smpl->ctx;
+     sctx->inp_token_ids = nullptr;
+     sctx->inp_counts    = nullptr;
++    sctx->inp_cols.clear();
+ }
+ 
+ static struct llama_sampler_i llama_sampler_penalties_i = {
+@@ -3920,8 +4000,10 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
+ 
+     std::vector<llama_logit_bias> to_search;
+ 
++    // backend graph inputs: biases [1, n, n_cols] and token ids [n, n_cols], and the owned columns
+     struct ggml_tensor * inp_logit_bias;
+     struct ggml_tensor * inp_logit_idxs;
++    std::vector<int64_t> inp_cols;
+ };
+ 
+ static const char * llama_sampler_logit_bias_name(const struct llama_sampler * smpl) {
+@@ -3984,25 +4066,29 @@ static void llama_sampler_logit_bias_backend_apply(
+         return;
+     }
+ 
+-    const size_t n = sctx->logit_bias.size();
++    const size_t  n      = sctx->logit_bias.size();
++    const int64_t n_cols = llama_sampler_data_n_cols(data);
+ 
+-    if (sctx->inp_logit_bias == nullptr) {
+-        GGML_ASSERT(sctx->inp_logit_idxs == nullptr);
++    // the biases of each column, written by the owner of the column
++    ggml_tensor * inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_cols);
++    ggml_set_name(inp_logit_bias, "logit_bias");
++    ggml_set_input(inp_logit_bias);
+ 
+-        sctx->inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+-        ggml_set_name(sctx->inp_logit_bias, "logit_bias");
+-        ggml_set_input(sctx->inp_logit_bias);
++    ggml_tensor * inp_logit_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, n_cols);
++    ggml_set_name(inp_logit_idxs, "logit_idxs");
++    ggml_set_input(inp_logit_idxs);
+ 
+-        sctx->inp_logit_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+-        ggml_set_name(sctx->inp_logit_idxs, "logit_idxs");
+-        ggml_set_input(sctx->inp_logit_idxs);
++    for (int64_t c = 0; c < n_cols; ++c) {
++        auto * owner = llama_sampler_data_owner<llama_sampler_logit_bias>(smpl, data, c);
++        GGML_ASSERT(owner->logit_bias.size() == n);
++        GGML_ASSERT(owner->inp_logit_bias == nullptr || owner->inp_logit_bias == inp_logit_bias);
++        owner->inp_logit_bias = inp_logit_bias;
++        owner->inp_logit_idxs = inp_logit_idxs;
++        owner->inp_cols.push_back(c);
+     }
+ 
+     ggml_tensor * cur = ggml_fill(ctx, data->logits, 0.0f);
+-
+-    cur = ggml_reshape_2d(ctx, cur, 1, ggml_nelements(cur));
+-    cur = ggml_set_rows(ctx, cur, sctx->inp_logit_bias, sctx->inp_logit_idxs);
+-    cur = ggml_reshape_1d(ctx, cur, ggml_nelements(cur));
++    cur = llama_sampler_scatter(ctx, cur, inp_logit_bias, inp_logit_idxs);
+ 
+     data->logits = ggml_add(ctx, data->logits, cur);
+ }
+@@ -4027,14 +4113,17 @@ static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * sm
+         data_logit_idxs[i] = lb.token;
+     }
+ 
+-    ggml_backend_tensor_set(sctx->inp_logit_bias, data_logit_bias.data(), 0, ggml_nbytes(sctx->inp_logit_bias));
+-    ggml_backend_tensor_set(sctx->inp_logit_idxs, data_logit_idxs.data(), 0, ggml_nbytes(sctx->inp_logit_idxs));
++    for (const int64_t c : sctx->inp_cols) {
++        ggml_backend_tensor_set(sctx->inp_logit_bias, data_logit_bias.data(), c * n * sizeof(float),   n * sizeof(float));
++        ggml_backend_tensor_set(sctx->inp_logit_idxs, data_logit_idxs.data(), c * n * sizeof(int32_t), n * sizeof(int32_t));
++    }
+ }
+ 
+ static void llama_sampler_logit_bias_backend_reset(struct llama_sampler * smpl) {
+     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
+     sctx->inp_logit_bias = nullptr;
+     sctx->inp_logit_idxs = nullptr;
++    sctx->inp_cols.clear();
+ }
+ 
+ static bool llama_sampler_logit_bias_backend_init(
+@@ -4089,6 +4178,7 @@ struct llama_sampler * llama_sampler_init_logit_bias(
+             /* .to_search      = */ {},
+             /* .inp_logit_bias = */ nullptr,
+             /* .inp_logit_idxs = */ nullptr,
++            /* .inp_cols       = */ {},
+         }
+     );
+ }
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db298..831233b 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -2,6 +2,7 @@
+ 
+ #include "llama.h"
+ 
++#include <string>
+ #include <vector>
+ 
+ struct llama_vocab;
+@@ -33,9 +34,16 @@ struct llama_sampler_chain {
+     mutable int64_t t_sample_us;
+ 
+     mutable int32_t n_sample;
++
++    // operations of the backend sampling graph (see llama_sampler_backend_signature)
++    std::string signature;
+ };
+ 
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
++
++// samplers with the same signature build the same backend graph and differ only in the inputs written by their
++// state, so they can sample their outputs as the columns of one graph
++const std::string & llama_sampler_backend_signature(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
+ 
+ struct llama_sampler * llama_sampler_init_dry_testing(
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 8a4e434..19d23e2 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -656,7 +656,17 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur, head_s);
++    if (model.mtp_head_sub != nullptr && head_w == model.output && head_s == nullptr) {
++        // draft vocabulary (llama_model_set_mtp_draft_vocab): logits of the chosen tokens, -inf for the others
++        const int64_t n_out = cur->ne[1];
++        const int64_t n_sub = model.mtp_head_sub->ne[1];
++        ggml_tensor * sub  = build_lora_mm(model.mtp_head_sub, cur, nullptr);
++        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, head_w->ne[1], n_out), -INFINITY);
++        full = ggml_set_rows(ctx0, full, ggml_reshape_3d(ctx0, sub, 1, n_sub, n_out), model.mtp_head_ids);
++        cur  = ggml_reshape_2d(ctx0, full, head_w->ne[1], n_out);
++    } else {
++        cur = build_lora_mm(head_w, cur, head_s);
++    }
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 48f1e93..466ecf0 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -315,6 +315,16 @@ struct server_slot {
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+ 
++    // pipelined generation (LLAMA_TOKEN_SAMPLED), see launch_slot_with_task():
++    //   fb_ok      - the task allows it
++    //   fb_pending - the last decode sampled the next token of the slot on the device, the host has not read it
++    //   fb_out_idx - batch index of the output of that decode
++    //   fb_tok_idx - index in prompt.tokens of the LLAMA_TOKEN_SAMPLED entry of the current batch, -1 if none
++    bool    fb_ok      = false;
++    bool    fb_pending = false;
++    int32_t fb_out_idx = -1;
++    int32_t fb_tok_idx = -1;
++
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -424,6 +434,11 @@ struct server_slot {
+ 
+         spec_is_replay = false;
+ 
++        fb_ok      = false;
++        fb_pending = false;
++        fb_out_idx = -1;
++        fb_tok_idx = -1;
++
+         last_nl_pos    = 0;
+         generated      = {};
+         has_new_line   = false;
+@@ -622,6 +637,11 @@ struct server_slot {
+                 if (audio_stream) {
+                     inp_embd.clear(); // rows are consumed, the next step produces new ones
+                 }
++            } else if (fb_pending) {
++                // the token was sampled on the device by the last decode: read it there, the host learns it later
++                add_ok &= batch.add(id, LLAMA_TOKEN_SAMPLED, prompt.tokens.pos_next(), true, false);
++                fb_tok_idx = prompt.tokens.size(); // the placeholder pushed below, set once the token is read
++                fb_pending = false;
+             } else {
+                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
+             }
+@@ -663,6 +683,9 @@ struct server_slot {
+ 
+             state = SLOT_STATE_IDLE;
+ 
++            fb_pending = false;
++            fb_tok_idx = -1;
++
+             // do not keep context of the child slots - the parent's context is enough
+             // nor of the stateless slots - no task ever reuses it
+             if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -2073,12 +2096,32 @@ private:
+             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+ 
+             // TODO: tmp until backend sampling is fully implemented
++            bool on_backend = false;
+             if (use_backend_sampling) {
+-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
++                on_backend = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+             } else {
+                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+             }
+ 
++            // pipelined generation (LLAMA_TOKEN_SAMPLED): the next decode is queued before the host reads the token.
++            // It needs: the whole chain on the backend with no state that depends on accepted tokens (no sampler with
++            // accept(), so a decode queued before the accept samples the same token), no per-token probabilities,
++            // plain text generation, a single slot (the entries of a batch read their tokens on the device or not), and
++            // the tokens read without a host round trip (otherwise a decode waits for the previous one: no gain)
++            {
++                bool stateless = on_backend;
++                llama_sampler * chain = common_sampler_get(slot.smpl.get());
++                for (int32_t i = 0; stateless && chain && i < llama_sampler_chain_n(chain); ++i) {
++                    stateless = llama_sampler_chain_get(chain, i)->iface->accept == nullptr;
++                }
++                slot.fb_ok = stateless && chain &&
++                    task.params.sampling.n_probs == 0 &&
++                    (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
++                    !slot.audio_stream && !spec && !mctx && slots.size() == 1 &&
++                    llama_sampled_input_on_device(ctx_tgt);
++                SLT_INF(slot, "pipelined generation: %s\n", slot.fb_ok ? "on" : "off");
++            }
++
+             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
+             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
+ 
+@@ -3759,6 +3802,28 @@ private:
+     }
+ 
+     void pre_decode() {
++        // pipelined generation queues the next decode before the pending token is read; when that token is the last
++        // one (token budget, context end) or the slot cannot continue the pipeline, read it now instead
++        iterate(slots, [&](server_slot & slot) {
++            if (!slot.fb_pending) {
++                return;
++            }
++            const bool last = slot.n_remaining() == 1 || slot.prompt.n_tokens() + 2 >= slot.n_ctx;
++            if (slot.state == SLOT_STATE_GENERATING && slot.fb_ok && !last) {
++                return;
++            }
++            slot.fb_pending = false;
++            if (slot.state != SLOT_STATE_GENERATING) {
++                return;
++            }
++            llama_token id;
++            {
++                scoped_timer timer(t_sampl, n_sampl);
++                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, slot.fb_out_idx);
++            }
++            handle_sampled_token(slot, id, slot.fb_out_idx);
++        });
++
+         // apply context-shift if needed
+         // TODO: simplify and improve
+         iterate(slots, [&](server_slot & slot) {
+@@ -4794,6 +4859,50 @@ private:
+         return true;
+     }
+ 
++    // a sampled token of a generating slot: accept it, update the stats and process it
++    // returns false if the slot was released (stop condition)
++    bool handle_sampled_token(server_slot & slot, llama_token id, int tok_idx) {
++        common_sampler_accept(slot.smpl.get(), id, true);
++
++        // the token is known, so the decode that sampled it is done: time measurement is valid here
++        const int64_t t_now = ggml_time_us();
++
++        slot.stats.n_gen += 1;
++
++        if (slot.stats.n_gen == 1) {
++            slot.stats.update_prompt_last();
++            slot.t_print_last = t_now;
++            slot.n_gen_last = 0;
++        }
++
++        slot.stats.update_gen_last();
++
++        const bool special = params_base.special ||
++            slot.task->params.sampling.preserved_tokens.find(id) != slot.task->params.sampling.preserved_tokens.end();
++
++        completion_token_output result;
++        result.tok          = id;
++        result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, special);
++        result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
++
++        if (slot.task->params.sampling.n_probs > 0) {
++            populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
++        }
++
++        if (!process_token(result, slot)) {
++            // release slot because of stop condition
++            slot.print_timings();
++            send_final_response(slot);
++            slot.release();
++
++            return false;
++        }
++
++        slot.print_timings_tg();
++
++        return true;
++    }
++
+     void post_decode(int32_t n_batch_tokens, int32_t off) {
+         // for checking if a given batch index is inside the current sub-batch
+         auto is_inside_view = [&](int32_t idx) {
+@@ -4870,48 +4979,36 @@ private:
+             // shifted according to the current sub-batch
+             const int tok_idx = slot.i_batch - off;
+ 
+-            llama_token id;
+-            {
+-                scoped_timer timer(t_sampl, n_sampl);
+-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+-            }
+-
+             slot.i_batch = -1;
+ 
+-            common_sampler_accept(slot.smpl.get(), id, true);
+-
+-            // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+-            const int64_t t_now = ggml_time_us();
+-
+-            slot.stats.n_gen += 1;
+-
+-            if (slot.stats.n_gen == 1) {
+-                slot.stats.update_prompt_last();
+-                slot.t_print_last = t_now;
+-                slot.n_gen_last = 0;
++            if (slot.fb_tok_idx >= 0) {
++                // the entry was LLAMA_TOKEN_SAMPLED: its token was sampled by the previous decode and is known as soon
++                // as that decode is done, while this decode already runs; the token this decode samples stays pending
++                const llama_token id = llama_get_sampled_input_ith(slot.ctx_tgt, tok_idx);
++                GGML_ASSERT(id != LLAMA_TOKEN_NULL);
++                slot.prompt.tokens.set_token(slot.fb_tok_idx, id);
++                slot.fb_tok_idx = -1;
++                if (handle_sampled_token(slot, id, tok_idx)) {
++                    slot.fb_pending = true;
++                    slot.fb_out_idx = tok_idx;
++                }
++                return;
+             }
+ 
+-            slot.stats.update_gen_last();
+-
+-            completion_token_output result;
+-            result.tok          = id;
+-            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+-            result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+-
+-            if (slot.task->params.sampling.n_probs > 0) {
+-                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
++            if (slot.fb_ok) {
++                // pipelined generation: the sampled token stays on the device, the next decode reads it
++                slot.fb_pending = true;
++                slot.fb_out_idx = tok_idx;
++                return;
+             }
+ 
+-            if (!process_token(result, slot)) {
+-                // release slot because of stop condition
+-                slot.print_timings();
+-                send_final_response(slot);
+-                slot.release();
+-
+-                return;
++            llama_token id;
++            {
++                scoped_timer timer(t_sampl, n_sampl);
++                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+             }
+ 
+-            slot.print_timings_tg();
++            handle_sampled_token(slot, id, tok_idx);
+         });
+ 
+         // speculative decoding - main model sample and accept

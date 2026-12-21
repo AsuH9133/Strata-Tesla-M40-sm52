@@ -1,0 +1,8 @@
+{
+  "rules": [
+    { "pattern": { "feature": "true", "matches": "" }, "profile": "cuda-no-force-p2" }
+  ],
+  "profiles": [
+    { "name": "cuda-no-force-p2", "settings": [ { "key": "0x166c5e", "value": 0 } ] }
+  ]
+}

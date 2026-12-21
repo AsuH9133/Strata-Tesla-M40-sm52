@@ -1,0 +1,257 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index e3ab084..16537d5 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4272,7 +4272,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         [](common_params & params, const std::string & value) {
+             const auto types_str = string_split<std::string>(value, ',');
+             auto types = common_speculative_types_from_names(types_str);
+-            params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
++            if (types == std::vector<enum common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE }) {
++                // "none" discards the types requested before it, in earlier --spec-type arguments as within one list
++                params.speculative.types = types;
++            } else {
++                params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
++            }
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+     add_opt(common_arg(
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index b0c067b..50ec0ce 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -477,6 +477,7 @@ struct leaf_alloc {
+ struct node_alloc {
+     struct tensor_alloc dst;
+     struct tensor_alloc src[GGML_MAX_SRC];
++    bool output; // the output flag at planning time: it decides whether the node's memory is freed after its last use
+ };
+ 
+ struct ggml_gallocr {
+@@ -857,6 +858,7 @@ static bool ggml_gallocr_reserve_n_impl(
+     for (int i = 0; i < graph->n_nodes; i++) {
+         struct ggml_tensor * node = graph->nodes[i];
+         struct node_alloc * node_alloc = &galloc->node_allocs[i];
++        node_alloc->output = (node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+         if (node->view_src || node->data) {
+             node_alloc->dst.buffer_id = -1;
+             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -1032,6 +1034,15 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+             return true;
+         }
+ 
++        // the plan frees a node's memory after its last use unless the node is an output: a node that became an output
++        // since the planning would be overwritten by later nodes (same sizes do not mean same lifetimes)
++        if (node_alloc->output != ((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0)) {
++#ifndef NDEBUG
++            GGML_LOG_DEBUG("%s: node %s changed its output flag\n", __func__, node->name);
++#endif
++            return true;
++        }
++
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+             struct ggml_tensor * src = node->src[j];
+             if (src == NULL) {
+diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
+index 51967c6..48dd811 100644
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -4,6 +4,7 @@
+ #include "argmax.cuh"
+ #include "common.cuh"
+ #include "sum.cuh"
++#include "top-k.cuh"
+ 
+ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
+     const int64_t row = blockIdx.x;
+@@ -82,6 +83,12 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     cudaStream_t stream = ctx.stream();
+ 
++    if (ne00 > GGML_CUDA_TOP1_CHUNK) {
++        // one block per row would leave most of the GPU idle on long rows (e.g. a vocabulary)
++        ggml_cuda_top1(ctx.pool(), src0_d, dst_d, ne00, nrows, stream);
++        return;
++    }
++
+     const int64_t num_blocks = nrows;
+     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
+     const dim3 blocks_dim(num_threads, 1, 1);
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index b0f6099..3358fae 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -278,6 +278,79 @@ static void top_k_argsort_cuda(
+     }
+ }
+ 
++// top-1 is the argmax: partial maxima of column chunks per block, then one block per row reduces them.
++// Ties resolve to the lowest column.
++static __device__ __forceinline__ void top1_merge(float & v, int & i, const float v2, const int i2) {
++    if (v2 > v || (v2 == v && (unsigned) i2 < (unsigned) i)) {
++        v = v2;
++        i = i2;
++    }
++}
++
++static __device__ __forceinline__ void top1_block_reduce(float & v, int & i) {
++#pragma unroll
++    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
++        top1_merge(v, i, __shfl_xor_sync(0xFFFFFFFF, v, offset, WARP_SIZE), __shfl_xor_sync(0xFFFFFFFF, i, offset, WARP_SIZE));
++    }
++    __shared__ float sv[32];
++    __shared__ int   si[32];
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int warp = threadIdx.x / WARP_SIZE;
++    if (lane == 0) {
++        sv[warp] = v;
++        si[warp] = i;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        v = lane < (int) (blockDim.x / WARP_SIZE) ? sv[lane] : -INFINITY;
++        i = lane < (int) (blockDim.x / WARP_SIZE) ? si[lane] : -1;
++#pragma unroll
++        for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
++            top1_merge(v, i, __shfl_xor_sync(0xFFFFFFFF, v, offset, WARP_SIZE), __shfl_xor_sync(0xFFFFFFFF, i, offset, WARP_SIZE));
++        }
++    }
++}
++
++static __global__ void top1_partial(const float * __restrict__ x, float * __restrict__ pv, int * __restrict__ pi, const int64_t ncols, const int64_t chunk) {
++    const int64_t row = blockIdx.y;
++    const int64_t c0  = blockIdx.x * chunk;
++    const int64_t c1  = min(c0 + chunk, ncols);
++    const float * rx  = x + row * ncols;
++    float v = -INFINITY;
++    int   i = -1;
++    for (int64_t c = c0 + threadIdx.x; c < c1; c += blockDim.x) {
++        top1_merge(v, i, rx[c], (int) c);
++    }
++    top1_block_reduce(v, i);
++    if (threadIdx.x == 0) {
++        pv[row * gridDim.x + blockIdx.x] = v;
++        pi[row * gridDim.x + blockIdx.x] = i;
++    }
++}
++
++static __global__ void top1_final(const float * __restrict__ pv, const int * __restrict__ pi, int * __restrict__ dst, const int nparts) {
++    const int row = blockIdx.x;
++    float v = -INFINITY;
++    int   i = -1;
++    for (int p = threadIdx.x; p < nparts; p += blockDim.x) {
++        top1_merge(v, i, pv[row * nparts + p], pi[row * nparts + p]);
++    }
++    top1_block_reduce(v, i);
++    if (threadIdx.x == 0) {
++        dst[row] = i < 0 ? 0 : i;
++    }
++}
++
++void ggml_cuda_top1(ggml_cuda_pool & pool, const float * x, int * dst, const int64_t ncols, const int64_t nrows, cudaStream_t stream) {
++    const int     block  = 256;
++    const int64_t chunk  = GGML_CUDA_TOP1_CHUNK; // 8 loads per thread per block
++    const int     nparts = (int) ((ncols + chunk - 1) / chunk);
++    ggml_cuda_pool_alloc<float> pv(pool, nparts * nrows);
++    ggml_cuda_pool_alloc<int>   pi(pool, nparts * nrows);
++    top1_partial<<<dim3(nparts, nrows), block, 0, stream>>>(x, pv.get(), pi.get(), ncols, chunk);
++    top1_final<<<nrows, block, 0, stream>>>(pv.get(), pi.get(), dst, nparts);
++}
++
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0   = dst->src[0];
+     const float *       src0_d = (const float *) src0->data;
+@@ -296,6 +369,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     const int device = ggml_cuda_get_device();
+ 
++    if (k == 1) {
++        ggml_cuda_top1(pool, src0_d, dst_d, ncols, nrows, stream);
++        return;
++    }
++
+ #ifdef CUB_TOP_K_AVAILABLE
+     // a single row always uses DeviceTopK if available
+     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+diff --git a/ggml/src/ggml-cuda/top-k.cuh b/ggml/src/ggml-cuda/top-k.cuh
+index f4d8f61..1849817 100644
+--- a/ggml/src/ggml-cuda/top-k.cuh
++++ b/ggml/src/ggml-cuda/top-k.cuh
+@@ -1,3 +1,9 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// column chunk of one block of ggml_cuda_top1(): longer rows are split across blocks
++#define GGML_CUDA_TOP1_CHUNK (8*256*4)
++
++// index of the maximum of each row (ties: lowest column), rows longer than a chunk are split across blocks
++void ggml_cuda_top1(ggml_cuda_pool & pool, const float * x, int * dst, int64_t ncols, int64_t nrows, cudaStream_t stream);
+diff --git a/tests/test-alloc.cpp b/tests/test-alloc.cpp
+index 45d9a3e..5c8a8d7 100644
+--- a/tests/test-alloc.cpp
++++ b/tests/test-alloc.cpp
+@@ -642,6 +642,41 @@ static void test_reallocation() {
+     }
+ }
+ 
++// A plan is reused for a graph with the same sizes; a node that is an output only in the new graph must not keep the
++// memory the plan gave to later nodes after the node's last use.
++static void test_reallocation_output_flag() {
++    dummy_backend    backend = dummy_backend_init(64, /*align*/ 4);
++    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
++    for (int pass = 0; pass < 2; ++pass) {
++        const bool mid_output = pass == 1;
++        auto [ctx, graph, ctx_ptr] = make_context();
++        ggml_tensor * a = make_input_with_size(ctx, 16);
++        ggml_tensor * b = make_input_with_size(ctx, 16);
++        ggml_tensor * x = ggml_add(ctx, a, b);      // last use: y
++        ggml_tensor * y = ggml_mul(ctx, x, b);
++        ggml_tensor * z = ggml_add(ctx, a, b);      // allocated after x is freed
++        ggml_tensor * w = ggml_add(ctx, y, z);
++        assign_names(ctx);
++        if (mid_output) {
++            ggml_set_output(x);
++        }
++        ggml_set_output(w);
++        ggml_build_forward_expand(graph, w);
++
++        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
++        check_all_allocated(graph);
++        check_no_overlap(graph);
++        if (!mid_output) {
++            // the scenario: without the output flag, a later node takes the memory of x
++            bool reused = false;
++            for (ggml_tensor * t : { z, w }) {
++                reused |= memory_overlap(t, x);
++            }
++            GGML_ASSERT(reused);
++        }
++    }
++}
++
+ static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+     GGML_ASSERT(graph->n_nodes == 3);
+     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
+@@ -1120,6 +1155,7 @@ int main() {
+     run("test_multiple_buffer_types", test_multiple_buffer_types);
+     run("test_buffer_size_zero", test_buffer_size_zero);
+     run("test_reallocation", test_reallocation);
++    run("test_reallocation_output_flag", test_reallocation_output_flag);
+     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
+     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 1630ff5..9cb9dbd 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -10773,6 +10773,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
+     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
+     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
++    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {8193,  2, 1, 1}));   // rows split across blocks
++    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}));  // a vocabulary row
++    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100000, 3, 1, 1}));
+ 
+     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
+         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));

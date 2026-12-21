@@ -1,0 +1,45 @@
+{
+  "exe": "D:/Program Files/Strata-M40/engine-bundle/shapes/q4_lite/0.1.79+m40-sm52-windows-x86_64-cuda-m40-sm52/strata.exe",
+  "args": [
+    "--pack", "D:\\models\\packs\\qwen4-35b-a3b-abliterated-q4_k_m",
+    "--native", "D:\\models\\models\\qwen4-35b-a3b\\trunk40-abliterated-Q4_K_M.gguf",
+    "--native-dense-gguf", "D:\\models\\models\\qwen4-35b-a3b\\trunk40-abliterated-Q4_K_M.gguf",
+    "--ple-gguf", "D:\\models\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-abliterated-Q4_K_M.gguf",
+    "--expert-profile", "D:\\models\\models\\qwen4-35b-a3b\\expert-profile-40x256.bin",
+    "--expert-cache", "auto",
+    "--prefill", "4096",
+    "--kv", "int8",
+    "--spec", "2",
+    "--max-context", "262144",
+    "--kv-resident", "32768",
+    "--vram-reserve-mib", "512"
+  ],
+  "cwd": "D:/Program Files/Strata-M40/engine-bundle/shapes/q4_lite/0.1.79+m40-sm52-windows-x86_64-cuda-m40-sm52",
+  "tokenizer": "D:\\models\\packs\\qwen4-35b-a3b-abliterated-q4_k_m\\tokenizer",
+  "model_name": "qwen4-35b-a3b-abliterated-q4_k_m",
+  "arch": "qwen4exp_q4_lite",
+  "log": "D:\\VibeCoding\\Strata-Tesla-M40-sm52\\strata-qwen4-35b-a3b-abliterated-q4_k_m.log",
+  "lib_dirs": [
+    "D:/Program Files/Strata-M40/engine-bundle/shapes/q4_lite/0.1.79+m40-sm52-windows-x86_64-cuda-m40-sm52"
+  ],
+  "port": 8080,
+  "gpu": 0,
+  "gpus_asked": true,
+  "shape_title": "Qwen Qwen4-35B-A3B abliterated Q4_K_M",
+  "env": {
+    "STRATA_SPEC_COST": "1",
+    "STRATA_ADAPT_NOWAIT": "1",
+    "STRATA_ADAPT_LAG": "2",
+    "STRATA_SIDE_MIXER": "2",
+    "STRATA_FUSE_WAIT": "2",
+    "STRATA_B6_MMVQ_ROWS": "1",
+    "STRATA_FUSE_DECODE": "1",
+    "STRATA_GR_UP75": "1",
+    "STRATA_TSUM": "1",
+    "STRATA_EXPERT_V2": "1",
+    "STRATA_EXPERT_V2K": "1"
+  },
+  "qwen4_mtp": "D:\\models\\models\\qwen4-35b-a3b\\mtp-rt-blk40",
+  "qwen4_mtp_mode": "auto",
+  "qwen4_mtp_spec": 3
+}

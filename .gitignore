@@ -61,3 +61,10 @@ build-vision-cuda12.bat
 
 /.ccache/
 /.rocm-win/
+
+# WorkBuddy session state (not project source)
+.workbuddy/
+# local A/B scratch and archived duplicates of files already in M40-optimization/
+ab_config_active.json
+ab_results.csv
+M40-optimization/archive-root-duplicates/

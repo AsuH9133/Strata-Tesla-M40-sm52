@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# build-local.sh — Local build without GitHub Actions
+# Usage: ./scripts/build-local.sh [cuda12|cuda11|all] [OLLAMA_VERSION]
+#
+# Examples:
+#   ./scripts/build-local.sh cuda12 v0.9.0
+#   ./scripts/build-local.sh all latest
+#   ./scripts/build-local.sh cuda11
+
+set -euo pipefail
+
+TARGET="${1:-all}"
+VERSION="${2:-latest}"
+JOBS="${JOBS:-$(nproc)}"
+OWNER="${GITHUB_OWNER:-$(git config user.name | tr '[:upper:]' '[:lower:]' | tr ' ' '-')}"
+REGISTRY="ghcr.io/${OWNER}/ollama-legacy"
+
+if [ "$VERSION" = "latest" ]; then
+  VERSION=$(curl -sf https://api.github.com/repos/ollama/ollama/releases/latest | jq -r '.tag_name')
+  echo "→ Latest Ollama version: $VERSION"
+fi
+
+SHORT="${VERSION#v}"
+
+build_cuda12() {
+  echo "=== Building cuda12-maxwell ($VERSION) ==="
+  docker build \
+    -f dockerfiles/Dockerfile.cuda12-maxwell \
+    --build-arg OLLAMA_VERSION="$VERSION" \
+    --build-arg JOBS="$JOBS" \
+    -t "${REGISTRY}:cuda12-maxwell-${SHORT}" \
+    -t "${REGISTRY}:cuda12-maxwell-latest" \
+    .
+  echo "✓ cuda12-maxwell-${SHORT} done"
+}
+
+build_cuda11() {
+  echo "=== Building cuda11-kepler ($VERSION) ==="
+  docker build \
+    -f dockerfiles/Dockerfile.cuda11-kepler \
+    --build-arg OLLAMA_VERSION="$VERSION" \
+    --build-arg JOBS="$JOBS" \
+    -t "${REGISTRY}:cuda11-kepler-${SHORT}" \
+    -t "${REGISTRY}:cuda11-kepler-latest" \
+    .
+  echo "✓ cuda11-kepler-${SHORT} done"
+}
+
+case "$TARGET" in
+  cuda12) build_cuda12 ;;
+  cuda11) build_cuda11 ;;
+  all)    build_cuda12; build_cuda11 ;;
+  *)      echo "Unknown target: $TARGET (cuda12|cuda11|all)"; exit 1 ;;
+esac
+
+echo ""
+echo "Images:"
+docker images "${REGISTRY}" --format "  {{.Repository}}:{{.Tag}}"

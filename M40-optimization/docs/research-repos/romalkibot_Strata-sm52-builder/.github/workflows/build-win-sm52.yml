@@ -1,0 +1,149 @@
+name: Build Windows CUDA Engine (sm_52 Maxwell)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: 'CUDA Compute Capability'
+        required: true
+        default: '52'
+      strata_ref:
+        description: 'Branch or Tag to build (e.g. main or v0.2.29)'
+        required: true
+        default: 'main'
+
+jobs:
+  build-windows-sm52:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Clone Strata repository
+        uses: actions/checkout@v4
+        with:
+          repository: Niko1221/Strata
+          ref: ${{ github.event.inputs.strata_ref }}
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Install CUDA Toolkit 12.8 (supports sm_52)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.8.0'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev", "nvrtc", "nvrtc_dev"]'
+
+      - name: Patch CMakeLists and CUDA kernels for sm_52
+        shell: python
+        run: |
+          import pathlib, re
+
+          # 1. Ensure CMakeLists.txt permits sm_52
+          for cmake_path in [pathlib.Path("CMakeLists.txt"), pathlib.Path("engine/CMakeLists.txt")]:
+              if cmake_path.exists():
+                  txt = cmake_path.read_text(encoding="utf-8")
+                  txt_new = re.sub(r'(_base\s+)60\b', r'\g<1>52', txt)
+                  if txt_new != txt:
+                      cmake_path.write_text(txt_new, encoding="utf-8")
+                      print(f"Patched architecture floor in {cmake_path}")
+
+          # 2. Inject sm_52 software fallbacks (double atomicAdd & __dp4a) into CUDA files
+          sm52_shim = """
+          #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
+          static __device__ __forceinline__ double atomicAdd(double* address, double val) {
+              unsigned long long int* address_as_ull = (unsigned long long int*)address;
+              unsigned long long int old = *address_as_ull, assumed;
+              do {
+                  assumed = old;
+                  old = atomicCAS(address_as_ull, assumed,
+                                  __double_as_longlong(val + __longlong_as_double(assumed)));
+              } while (assumed != old);
+              return __longlong_as_double(old);
+          }
+          #endif
+          #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+          static __device__ __forceinline__ int __dp4a(int srcA, int srcB, int c) {
+              char4 a = *reinterpret_cast<const char4*>(&srcA);
+              char4 b = *reinterpret_cast<const char4*>(&srcB);
+              return c + int(a.x)*int(b.x) + int(a.y)*int(b.y) + int(a.z)*int(b.z) + int(a.w)*int(b.w);
+          }
+          #endif
+          """
+
+          for cu_file in pathlib.Path(".").rglob("*.cu"):
+              src = cu_file.read_text(encoding="utf-8")
+              modified = False
+
+              # Inject double atomicAdd / __dp4a shim if referenced
+              if ("atomicAdd" in src or "__dp4a" in src) and "address_as_ull" not in src:
+                  src = sm52_shim + "\n" + src
+                  modified = True
+
+              # Guard f16x2 PTX inline assembly in moe_ws_down.cu for __CUDA_ARCH__ < 530
+              if cu_file.name == "moe_ws_down.cu" and "f16x2" in src and "__CUDA_ARCH__ < 530" not in src:
+                  src = re.sub(
+                      r'asm\s*\(\s*"fma\.rn\.f16x2\s+%0,\s*%1,\s*%2,\s*%3;"\s*:\s*"=r"\(([^)]+)\)\s*:\s*"r"\(([^)]+)\),\s*"r"\(([^)]+)\),\s*"r"\(([^)]+)\)\s*\);',
+                      r'''{
+                        __half2 _a = *reinterpret_cast<const __half2*>(&\2);
+                        __half2 _b = *reinterpret_cast<const __half2*>(&\3);
+                        __half2 _c = *reinterpret_cast<const __half2*>(&\4);
+                        float2 _fa = __half22float2(_a), _fb = __half22float2(_b), _fc = __half22float2(_c);
+                        __half2 _res = __float22half2_rn(make_float2(_fa.x * _fb.x + _fc.x, _fa.y * _fb.y + _fc.y));
+                        \1 = *reinterpret_cast<unsigned int*>(&_res);
+                      }''',
+                      src
+                  )
+                  src = re.sub(
+                      r'asm\s*\(\s*"add\.rn\.f16x2\s+%0,\s*%1,\s*%2;"\s*:\s*"=r"\(([^)]+)\)\s*:\s*"r"\(([^)]+)\),\s*"r"\(([^)]+)\)\s*\);',
+                      r'''{
+                        __half2 _a = *reinterpret_cast<const __half2*>(&\2);
+                        __half2 _b = *reinterpret_cast<const __half2*>(&\3);
+                        float2 _fa = __half22float2(_a), _fb = __half22float2(_b);
+                        __half2 _res = __float22half2_rn(make_float2(_fa.x + _fb.x, _fa.y + _fb.y));
+                        \1 = *reinterpret_cast<unsigned int*>(&_res);
+                      }''',
+                      src
+                  )
+                  modified = True
+
+              if modified:
+                  cu_file.write_text(src, encoding="utf-8")
+                  print(f"Patched {cu_file}")
+
+      - name: Configure CMake
+        run: |
+          $srcDir = if (Test-Path "engine/CMakeLists.txt") { "engine" } else { "." }
+          cmake -S $srcDir -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_EXPERIMENTAL_SM60=ON `
+            -DCMAKE_CUDA_ARCHITECTURES=${{ github.event.inputs.cuda_arch }}
+
+      - name: Build Strata Engine
+        run: cmake --build build --target strata -j
+
+      - name: Package Engine & CUDA Runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\strata*.exe" -Destination "dist\" -ErrorAction SilentlyContinue
+          Copy-Item "build\*.dll" -Destination "dist\" -ErrorAction SilentlyContinue
+
+          $cudaBin = "$env:CUDA_PATH\bin"
+          Copy-Item "$cudaBin\cudart64_12.dll" -Destination "dist\" -ErrorAction SilentlyContinue
+          Copy-Item "$cudaBin\cublas64_12.dll" -Destination "dist\" -ErrorAction SilentlyContinue
+          Copy-Item "$cudaBin\cublasLt64_12.dll" -Destination "dist\" -ErrorAction SilentlyContinue
+
+          Get-ChildItem "dist\"
+
+      - name: Upload Windows sm_52 Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-windows-x64-cuda12-sm52
+          path: dist/*
+          retention-days: 14
