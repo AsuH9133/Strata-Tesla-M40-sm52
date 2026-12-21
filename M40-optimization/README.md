@@ -87,6 +87,15 @@ Qwen4-35B-A3B 的模板只认四档（见控制端 `serve/qwen4_dialect.py`）�
 
 配置里 `"effort": "high"` 不是最高档；要"超高"用 `xhigh`（或在请求里传 `reasoning_effort: "xhigh"`/`"max"`）。注意思考越长会占用更多 decode token——追求 tok/s 时关思考最快。
 
+### Swift-Heretic Cyber-Lora 模型（2026-12-21 加入）
+
+`启动-Swift-Heretic-IQ3_S-speedopt.bat` → `configs/strata-swift-heretic-iq3_s-speedopt.json`。来源 HF `PurpleYoba/swift-qwen4-35b-a3b-heretic-cyber-lora-gsq-rco-iq3-s`，同为 GSQ-RCO IQ3_S，走 mode-8 表。它是 Swift（思考更短）+ Heretic（去拒答）+ Cyber-Frost LoRA（安全/工具/数学）。
+
+- 仓库 87GB 只需下 2 个分片：00001 主权重（16.1GB）+ 00002 PLE/ngram 表（10.7GB）。MTP 头、router、embedding、tokenizer 与本地原版字节一致，可复用 `mtp-rt-blk40`。
+- 本地处理：`qwen4_split_gguf.py` → `trunk40-swift-heretic-IQ3_S.gguf`，`iq_pack.py --compat-bf16` → `D:\models\packs\qwen4-35b-a3b-swift-heretic-iq3_s`（2.2GB）。
+- 实测（speedopt 引擎）：开思考 53.7、关思考 61.8、重复文本 72.1 tok/s（草稿 94%）——比原版 GSQ-RCO 略快，因 Swift 思考更短、草稿接受率更高。warm-up `12:122ms`。
+- 下载脚本 `scripts/download_model.py`（8 线程断点续传）保留作备用。
+
 ## 六、克隆后必读
 
 - 引擎二进制 `build-m40-perf/strata.exe`（114MB）**不入库**（GitHub 单文件 100MB 限制）。克隆后按第四节本机编译，或从项目 Release 下载对应引擎；配置里的 `exe`/`cwd`/`lib_dirs` 指向本机绝对路径，换机器需相应修改。
